@@ -387,47 +387,13 @@ def init_db():
     else:
         db.connection.executescript(schema)
 
-    # Safe migration: add student visibility control to existing databases.
-    if is_postgres:
-        column = db.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_name = 'users'
-              AND column_name = 'is_hidden'
-            """
-        ).fetchone()
-        has_hidden_column = column is not None
-    else:
-        columns = db.execute("PRAGMA table_info(users)").fetchall()
-        has_hidden_column = any(
-            column["name"] == "is_hidden" for column in columns
-        )
-
-    if not has_hidden_column:
-        db.execute(
-            "ALTER TABLE users "
-            "ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0"
-        )
-
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS active_sessions (
-            user_id INTEGER PRIMARY KEY,
-            session_token TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-
-    db.execute(
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS
-        uq_marks_submission_question
-        ON marks(submission_id, question_id)
-        """
-    )
+    # Commit the base schema before starting versioned migrations.
     db.commit()
+
+    from .migrations.runner import apply_migrations
+    from .migrations.versions import MIGRATIONS
+
+    apply_migrations(db, MIGRATIONS)
 
     seed_reference_data(db)
 
