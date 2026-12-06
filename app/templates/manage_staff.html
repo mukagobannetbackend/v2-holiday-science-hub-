@@ -48,6 +48,8 @@
                         <form class="inline-form" method="post"
                               action="{{ url_for('delete_staff', profile_id=profile.id) }}"
                               onsubmit="return confirm('Delete this staff profile permanently?');">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                             <button class="btn tiny danger" type="submit">Delete</button>
                         </form>
                     </td>

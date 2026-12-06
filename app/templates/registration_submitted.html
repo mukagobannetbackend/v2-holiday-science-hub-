@@ -1,0 +1,23 @@
+{% extends 'base.html' %}
+{% block title %}Registration submitted - Holiday Science Hub{% endblock %}
+
+{% block content %}
+<div class="auth-wrap">
+    <div class="auth-card">
+        <span class="eyebrow">REGISTRATION RECEIVED</span>
+        <h1>{{ organisation_name }}</h1>
+        <p>Your organisation registration has been submitted successfully.</p>
+
+        <p><strong>Your organisation code</strong></p>
+        <p style="font-size:1.35rem; font-weight:700; letter-spacing:1px;">
+            {{ organisation_code }}
+        </p>
+
+        <p>Keep this code safe. You will need it when signing in after your organisation has been approved and your account activated.</p>
+
+        <p>Your registration is currently pending review. You cannot sign in yet.</p>
+
+        <a class="btn primary wide" href="{{ url_for('login_view') }}">Return to sign in</a>
+    </div>
+</div>
+{% endblock %}

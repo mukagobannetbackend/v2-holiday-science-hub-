@@ -32,11 +32,15 @@
             <form method="post"
                   action="{{ url_for('decide_test_download', req_id=item.id, decision='approve') }}"
                   onsubmit="return confirm('Approve this student download request?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                 <button class="btn primary" type="submit">Approve</button>
             </form>
             <form method="post"
                   action="{{ url_for('decide_test_download', req_id=item.id, decision='reject') }}"
                   onsubmit="return confirm('Reject this student download request?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                 <button class="btn ghost" type="submit">Reject</button>
             </form>
         </div>

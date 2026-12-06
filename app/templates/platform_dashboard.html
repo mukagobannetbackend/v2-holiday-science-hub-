@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Platform Control Centre | Holiday Science Hub</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1120;color:#e7edf7;font-family:Inter,Arial,sans-serif}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:250px;background:#111b2c;border-right:1px solid #26344b;padding:25px 16px;flex-shrink:0}
+.brand{font-size:17px;font-weight:800;padding:8px 10px 25px}
+.brand small{display:block;color:#83aee9;font-size:10px;letter-spacing:1.5px;margin-top:7px}
+.navtitle{font-size:10px;color:#71839d;font-weight:800;letter-spacing:1.5px;margin:23px 10px 9px}
+.nav a{display:block;color:#aebbd0;text-decoration:none;padding:11px 12px;border-radius:8px;font-size:13px;margin:3px 0}
+.nav a.active,.nav a:hover{background:#203655;color:#fff}
+.main{flex:1;min-width:0;padding:30px 34px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:30px}
+.eyebrow{color:#83aee9;font-size:10px;font-weight:800;letter-spacing:1.7px}
+h1{font-size:27px;margin:7px 0}
+.muted{color:#8e9eb5;font-size:13px}
+.account{font-size:12px;color:#b7c5d9;text-align:right}
+.account a{color:#8fbaff;text-decoration:none;display:inline-block;margin-top:8px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px;margin-bottom:28px}
+.metric{background:#141f32;border:1px solid #293a54;border-radius:13px;padding:20px}
+.metric span{color:#9aabc2;font-size:12px}
+.metric strong{display:block;font-size:29px;margin-top:12px}
+.section{background:#141f32;border:1px solid #293a54;border-radius:13px;margin-bottom:22px;overflow:hidden}
+.sectionhead{display:flex;justify-content:space-between;align-items:center;padding:19px 21px;border-bottom:1px solid #293a54}
+h2{font-size:16px;margin:0}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:14px 18px;border-bottom:1px solid #25344a;font-size:12px}
+th{color:#8194af;font-weight:700}
+td{color:#d2dceb}
+.status{display:inline-block;padding:5px 9px;border-radius:20px;background:#263750;color:#b8d5ff;font-size:11px}
+.empty{padding:28px;color:#91a2b9;font-size:13px}
+.modules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;padding:18px}
+.module{border:1px solid #2a3b55;border-radius:10px;padding:17px;background:#101a2b}
+.module strong{display:block;font-size:13px;margin-bottom:7px}
+.module p{font-size:11px;color:#91a2b9;line-height:1.5;margin:0}
+@media(max-width:1000px){.grid{grid-template-columns:repeat(2,1fr)}.modules{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:700px){.layout{display:block}.sidebar{width:100%;padding:14px}.nav{display:flex;overflow:auto;gap:5px}.navtitle{display:none}.nav a{white-space:nowrap}.main{padding:22px 15px}.grid{gap:9px}.metric{padding:14px}.metric strong{font-size:23px}.modules{grid-template-columns:1fr}.top{align-items:flex-start}}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+  <div class="brand">HOLIDAY SCIENCE HUB<small>PLATFORM CONTROL CENTRE</small></div>
+  <div class="navtitle">OVERVIEW</div>
+  <nav class="nav">
+    <a class="active" href="{{ url_for('platform_dashboard') }}">Dashboard</a>
+  </nav>
+  <div class="navtitle">PLATFORM MANAGEMENT</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_organisations') }}">Organisations</a>
+    <a href="#subscriptions">Subscriptions & Plans</a>
+    <a href="#payments">Payments & Reconciliation</a>
+    <a href="#administrators">Administrators</a>
+  </nav>
+  <div class="navtitle">GOVERNANCE</div>
+  <nav class="nav">
+    <a href="#security">Security Centre</a>
+    <a href="#audit">Audit & Activity Logs</a>
+    <a href="#messaging">Messaging Centre</a>
+    <a href="#analytics">Analytics & Reports</a>
+    <a href="#settings">Platform Settings</a>
+  </nav>
+</aside>
+
+<main class="main">
+  <header class="top">
+    <div>
+      <div class="eyebrow">PLATFORM OPERATIONS</div>
+      <h1>Control Centre</h1>
+      <div class="muted">Central oversight of organisations, subscriptions and platform operations.</div>
+    </div>
+    <div class="account">
+      {{ admin.full_name }}<br>{{ admin.email }}<br>
+      <form method="post" action="{{ url_for('platform_logout_view') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Sign out securely</button>
+      </form>
+    </div>
+  </header>
+
+  <section class="grid">
+    <div class="metric"><span>Total organisations</span><strong>{{ stats.organisations }}</strong></div>
+    <div class="metric"><span>Pending approvals</span><strong>{{ stats.pending_organisations }}</strong></div>
+    <div class="metric"><span>Active subscriptions</span><strong>{{ stats.active_subscriptions }}</strong></div>
+    <div class="metric"><span>Payments awaiting review</span><strong>{{ stats.pending_payments }}</strong></div>
+  </section>
+
+  <section class="section" id="organisations">
+    <div class="sectionhead"><h2>Recently registered organisations</h2><a href="{{ url_for('platform_organisations') }}">Manage all organisations →</a></div>
+    {% if organisations %}
+    <table>
+      <thead><tr><th>Organisation</th><th>Code</th><th>Contact email</th><th>Status</th><th>Created</th></tr></thead>
+      <tbody>
+      {% for org in organisations %}
+      <tr>
+        <td>{{ org.name }}</td>
+        <td>{{ org.code }}</td>
+        <td>{{ org.contact_email or '—' }}</td>
+        <td><span class="status">{{ org.status }}</span></td>
+        <td>{{ org.created_at }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty">No organisations have been registered yet.</div>
+    {% endif %}
+  </section>
+
+  <section class="section" id="analytics">
+    <div class="sectionhead"><h2>Platform management domains</h2><span class="muted">Expansion roadmap</span></div>
+    <div class="modules">
+      <div class="module"><strong>Organisation lifecycle</strong><p>Registration review, approval, suspension, reactivation and tenant oversight.</p></div>
+      <div class="module" id="subscriptions"><strong>Subscriptions & plans</strong><p>Plan configuration, billing cycles, renewals, limits, expiry and grace periods.</p></div>
+      <div class="module" id="payments"><strong>Payments & reconciliation</strong><p>Manual verification, mobile money references, transaction history and reconciliation.</p></div>
+      <div class="module" id="administrators"><strong>Administrator governance</strong><p>Organisation administrator accounts, access status and credential recovery.</p></div>
+      <div class="module" id="security"><strong>Security centre</strong><p>Platform sessions, login activity, access controls and security events.</p></div>
+      <div class="module" id="audit"><strong>Audit and activity</strong><p>Traceable records of important platform-level actions and decisions.</p></div>
+      <div class="module" id="messaging"><strong>Messaging centre</strong><p>Targeted organisation messages and platform-wide announcements.</p></div>
+      <div class="module"><strong>Analytics and reports</strong><p>Growth, subscription performance, collections and operational reporting.</p></div>
+      <div class="module" id="settings"><strong>Platform configuration</strong><p>Global policies, defaults, security settings and operational controls.</p></div>
+    </div>
+  </section>
+</main>
+</div>
+</body>
+</html>

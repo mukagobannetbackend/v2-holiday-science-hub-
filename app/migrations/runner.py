@@ -51,9 +51,46 @@ def apply_migrations(db, migrations):
         if applied is not None:
             continue
 
+        requires_sqlite_fk_rebuild = (
+            not db.is_postgres
+            and getattr(
+                upgrade,
+                "requires_sqlite_foreign_keys_off",
+                False,
+            )
+        )
+        foreign_keys_were_enabled = False
+
         try:
+            if requires_sqlite_fk_rebuild:
+                foreign_keys_were_enabled = bool(
+                    db.execute("PRAGMA foreign_keys").fetchone()[0]
+                )
+
+                if foreign_keys_were_enabled:
+                    db.execute("PRAGMA foreign_keys=OFF")
+
+                    if db.execute(
+                        "PRAGMA foreign_keys"
+                    ).fetchone()[0]:
+                        raise RuntimeError(
+                            "Could not disable SQLite foreign keys "
+                            "before the table rebuild."
+                        )
+
             db.execute("BEGIN")
             upgrade(db)
+
+            if requires_sqlite_fk_rebuild:
+                violations = db.execute(
+                    "PRAGMA foreign_key_check"
+                ).fetchall()
+
+                if violations:
+                    raise RuntimeError(
+                        "Migration created SQLite foreign-key violations: "
+                        f"{[tuple(row) for row in violations[:5]]}"
+                    )
 
             db.execute(
                 """
@@ -69,3 +106,18 @@ def apply_migrations(db, migrations):
         except Exception:
             db.rollback()
             raise
+
+        finally:
+            if (
+                requires_sqlite_fk_rebuild
+                and foreign_keys_were_enabled
+            ):
+                db.execute("PRAGMA foreign_keys=ON")
+
+                if not db.execute(
+                    "PRAGMA foreign_keys"
+                ).fetchone()[0]:
+                    raise RuntimeError(
+                        "SQLite foreign-key enforcement could not "
+                        "be restored after migration."
+                    )

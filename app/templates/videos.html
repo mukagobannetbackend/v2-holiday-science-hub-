@@ -4,6 +4,8 @@
     {% if user.role!='student' %}
     <div class="panel form-panel">
         <h2>Add a YouTube lesson</h2><form method="post" class="form-grid">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
             <label>Title<input name="title" required></label>
             <label>Class<select name="class_id">{% for c in classes %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select></label>
             <label>Subject<select name="subject_id">{% for s in subjects %}<option value="{{s.id}}">

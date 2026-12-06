@@ -1,28 +1,31 @@
+
 {% extends 'base.html' %}
-{% block title %}{{ test.title }} ? Holiday Science Hub{% endblock %}
+{% block title %}{{ test.title }} - Holiday Science Hub{% endblock %}
 {% block content %}
 <div class="page-head">
     <div>
-        <span class="eyebrow">{{ test.class_name }} ? {{ test.subject_name }}</span>
+        <span class="eyebrow">{{ test.class_name }} - {{ test.subject_name }}</span>
         <h1>{{ test.title }}</h1>
         <p>{{ test.instructions }}</p>
     </div>
-    <span class="status {{ 'ok' if submission and submission.status=='Submitted' else 'warn' }}">
+    <span class="status {{ 'ok' if submission and submission.status == 'Submitted' else 'warn' }}">
         {{ submission.status if submission else 'Not started' }}
     </span>
 </div>
 
-<form method="post" enctype="multipart/form-data" class="answer-sheet">
+<form method="post" enctype="multipart/form-data" class="answer-sheet" id="answer-sheet">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
     <article class="question-card">
-        <h2>Upload your handwritten script (optional)</h2>
-        <p>Upload your complete handwritten paper as one PDF, or upload a PNG/JPG photograph.</p>
+        <h2>Complete handwritten answer sheet (optional)</h2>
+        <p>Upload your complete handwritten paper as one PDF or a PNG/JPG photograph. Maximum 25 MB.</p>
 
         {% if script_file %}
-            <p class="status ok">Script uploaded: {{ script_file }}</p>
+            <p class="status ok">Previously uploaded: {{ script_file }}</p>
         {% endif %}
 
         <label>
-            Choose PDF or photograph (maximum 25 MB)
+            Choose your answer sheet
             <input type="file" name="script_file"
                    accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
                    {% if submission and submission.status == 'Submitted' %}disabled{% endif %}>
@@ -35,10 +38,32 @@
             <span>QUESTION {{ q.question_number }}</span>
             <b>{{ q.marks }} marks</b>
         </div>
+
         <h2>{{ q.question_text }}</h2>
-        <textarea name="answer_{{ q.id }}"
-            {% if submission and submission.status=='Submitted' %}disabled{% endif %}
-            placeholder="Write your answer here...">{{ answers.get(q.id, '') }}</textarea>
+
+        <label>
+            Your written answer
+            <textarea name="answer_{{ q.id }}"
+                {% if submission and submission.status == 'Submitted' %}disabled{% endif %}
+                placeholder="Write your answer here...">{{ answers.get(q.id, '') }}</textarea>
+        </label>
+
+        {% if q.allow_paper_upload %}
+        <div class="form-group">
+            <label>
+                Upload photographs of your answer to this question
+                <input type="file"
+                       name="paper_drawings_{{ q.id }}"
+                       class="question-images"
+                       data-question="{{ q.id }}"
+                       accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                       multiple
+                       {% if submission and submission.status == 'Submitted' %}disabled{% endif %}>
+            </label>
+            <small>You may select multiple PNG or JPG images for this question. Maximum 25 MB per image.</small>
+            <div class="image-previews" id="previews-{{ q.id }}"></div>
+        </div>
+        {% endif %}
     </article>
     {% endfor %}
 
@@ -46,7 +71,9 @@
     <div class="sticky-actions">
         <button class="btn ghost" name="action" value="draft">Save draft</button>
         <button class="btn primary" name="action" value="submit"
-            onclick="return confirm('Submit and lock this script?')">Submit script</button>
+                onclick="return confirm('Submit and lock this script?')">
+            Submit script
+        </button>
     </div>
     {% else %}
     <div class="panel success-panel">
@@ -58,9 +85,51 @@
 {% if test_download_ready %}
 <section class="panel form-panel">
     <h2>Completed marked test</h2>
-    <p>Your teacher has released your results and attached the marking guide. You can download your completed test report and marking guide immediately.</p>
-
-    <a class="btn primary" href="{{ url_for('download_marked_test', submission_id=submission.id) }}">Download completed test and marking guide (ZIP)</a>
+    <p>Your teacher has released your results and attached the marking guide.</p>
+    <a class="btn primary" href="{{ url_for('download_marked_test', submission_id=submission.id) }}">
+        Download completed test and marking guide (ZIP)
+    </a>
 </section>
 {% endif %}
+
+<script>
+document.querySelectorAll('.question-images').forEach(input => {
+    input.addEventListener('change', () => {
+        const preview = document.getElementById(
+            `previews-${input.dataset.question}`
+        );
+
+        preview.replaceChildren();
+
+        Array.from(input.files).forEach((file, index) => {
+            const item = document.createElement('div');
+            item.className = 'image-preview-item';
+
+            const image = document.createElement('img');
+            image.src = URL.createObjectURL(file);
+            image.alt = file.name;
+            image.style.maxWidth = '120px';
+            image.style.maxHeight = '120px';
+
+            const name = document.createElement('span');
+            name.textContent = file.name;
+
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.textContent = 'Remove';
+            remove.addEventListener('click', () => {
+                const transfer = new DataTransfer();
+                Array.from(input.files).forEach((selected, i) => {
+                    if (i !== index) transfer.items.add(selected);
+                });
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change'));
+            });
+
+            item.append(image, name, remove);
+            preview.append(item);
+        });
+    });
+});
+</script>
 {% endblock %}

@@ -42,6 +42,8 @@
 
     <form method="post" action="{{ url_for('grant_resource_permissions') }}"
           onsubmit="return confirm('Grant download access to all selected student-resource combinations?');">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
         <input type="hidden" name="class_id" value="{{ selected_class.id }}">
 
         <div class="section-head">
@@ -136,6 +138,8 @@
 <div class="table-wrap">
     <form method="post" action="{{ url_for('revoke_resource_permissions') }}"
           onsubmit="return confirm('Revoke the selected bulk download permissions? Individual approvals will remain unaffected.');">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
         <input type="hidden" name="class_id" value="{{ selected_class.id }}">
         <table>
             <thead>

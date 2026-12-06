@@ -17,6 +17,8 @@
     <p class="muted">The account remains inactive until the payment is approved.</p>
 
     <form method="post" action="{{ url_for('register_student') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
         <div class="form-grid">
             <label>
                 Full name
@@ -101,6 +103,8 @@
 
 <div class="panel" style="margin-bottom:16px;">
     <form id="bulkStudentForm" method="post" action="{{ url_for('bulk_student_action') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
         <div class="form-grid">
             <label>
                 Bulk account action
@@ -177,6 +181,8 @@
                 <td>
                     {% if viewing_hidden %}
                     <form method="post" action="{{ url_for('bulk_student_action') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                         <input type="hidden" name="action" value="show">
                         <input type="hidden" name="student_ids" value="{{ s.id }}">
                         <button class="btn tiny" type="submit">Show in register</button>
@@ -185,14 +191,20 @@
 
                     {% if s.payment_status == 'Pending' %}
                     <form method="post" action="{{ url_for('approve_student', student_id=s.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                         <button class="btn tiny" type="submit">Approve payment</button>
                     </form>
                     {% elif s.payment_status in ['Approved/Paid', 'Approved'] and s.is_active %}
                     <form method="post" action="{{ url_for('suspend_student', student_id=s.id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                         <button class="btn tiny danger" type="submit">Suspend</button>
                     </form>
                     {% elif s.payment_status in ['Approved/Paid', 'Approved'] and not s.is_active %}
                     <form method="post" action="{{ url_for('bulk_student_action') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                         <input type="hidden" name="action" value="restore">
                         <input type="hidden" name="student_ids" value="{{ s.id }}">
                         <button class="btn tiny" type="submit">Restore account</button>

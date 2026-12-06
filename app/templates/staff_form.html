@@ -11,6 +11,8 @@
 </div>
 
 <form class="panel staff-edit-form" method="post" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
     <div class="form-grid">
         <label>Full name *
             <input name="full_name" maxlength="120" required

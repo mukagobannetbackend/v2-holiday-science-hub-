@@ -1,16 +1,17 @@
 from __future__ import annotations
-import csv, io, os, re, secrets, mimetypes
+import csv, io, json, os, re, secrets, mimetypes
 import html, zipfile, subprocess, tempfile, urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, send_file, jsonify
+from flask_wtf.csrf import CSRFProtect
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash
 import cloudinary
 import cloudinary.uploader
 import cloudinary.utils
 from .db import init_db, close_db, get_db, row, rows, now, audit
-from .auth import current_user, login_user, logout_user, login, role_required, student_required, staff_required, admin_required, assigned_student, set_password
+from .auth import current_user, login_user, logout_user, login, role_required, student_required, staff_required, admin_required, assigned_student, set_password, current_platform_admin, platform_login, platform_logout, platform_admin_required, set_platform_admin_password
 
 ALLOWED_UPLOADS={'pdf','png','jpg','jpeg','docx','pptx','ppt'}
 def create_app(test_config=None):
@@ -22,7 +23,8 @@ def create_app(test_config=None):
         database_url = database_url.replace('postgres://', 'postgresql://', 1)
 
     app.config.from_mapping(
-        SECRET_KEY=os.getenv('FLASK_SECRET_KEY', 'dev-only-change-me'),
+        APP_ENV=os.getenv('APP_ENV', 'development').strip().lower(),
+        SECRET_KEY=os.getenv('FLASK_SECRET_KEY') or 'dev-only-change-me',
         DATABASE_URL=database_url,
         DATABASE_PATH=os.getenv(
             'HUB_DATABASE_PATH',
@@ -36,11 +38,40 @@ def create_app(test_config=None):
         SEED_DEMO_DATA=os.getenv(
             'SEED_DEMO_DATA',
             'false'
-        ).lower() == 'true'
+        ).lower() == 'true',
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE='Lax',
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        SESSION_REFRESH_EACH_REQUEST=False
     )
 
     if test_config:
         app.config.update(test_config)
+
+    production_mode = app.config.get('APP_ENV') == 'production'
+    if production_mode and not app.config.get('TESTING'):
+        secret_key = app.config.get('SECRET_KEY')
+        if (
+            not isinstance(secret_key, str)
+            or len(secret_key.encode('utf-8')) < 32
+            or secret_key == 'dev-only-change-me'
+        ):
+            raise RuntimeError(
+                'Production requires FLASK_SECRET_KEY with at least '
+                '32 bytes of secret material.'
+            )
+
+    app.config['SESSION_COOKIE_SECURE'] = production_mode
+    app.config['SESSION_COOKIE_HTTPONLY'] = True
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+    app.config['WTF_CSRF_SSL_STRICT'] = production_mode
+
+    if production_mode:
+        app.config['DEBUG'] = False
+        app.config['PREFERRED_URL_SCHEME'] = 'https'
+
+    csrf = CSRFProtect()
+    csrf.init_app(app)
     cloudinary.config(
         cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
         api_key=os.getenv("CLOUDINARY_API_KEY"),
@@ -53,13 +84,30 @@ def create_app(test_config=None):
 
     with app.app_context():
         init_db()
-
     @app.context_processor
     def inject():
+        user = current_user()
+
+        if user:
+            organisation_id = user['organisation_id']
+
+            classes = rows(
+                'SELECT * FROM classes WHERE organisation_id=? ORDER BY id',
+                (organisation_id,)
+            )
+
+            subjects = rows(
+                'SELECT * FROM subjects WHERE organisation_id=? ORDER BY name',
+                (organisation_id,)
+            )
+        else:
+            classes = []
+            subjects = []
+
         return {
-            'user': current_user(),
-            'classes': rows('SELECT * FROM classes ORDER BY id'),
-            'subjects': rows('SELECT * FROM subjects ORDER BY name'),
+            'user': user,
+            'classes': classes,
+            'subjects': subjects,
             'current_path': request.path
         }
 
@@ -76,10 +124,262 @@ def create_app(test_config=None):
           })
     @app.get('/manus-routes.json')
     def route_manifest(): return jsonify({'routes':[{'path':'/','title':'Holiday Coaching Hub'},{'path':'/login','title':'Sign in'},{'path':'/dashboard','title':'Dashboard'},{'path':'/library','title':'Library'},{'path':'/timetable','title':'Timetable'},{'path':'/tests','title':'Assessments'},{'path':'/videos','title':'Video lessons'}]})
+    @app.route('/platform/login', methods=['GET', 'POST'])
+    def platform_login_view():
+        if request.method == 'POST':
+            admin = platform_login(
+                request.form.get('email', ''),
+                request.form.get('password', '')
+            )
+            if admin:
+                destination = (
+                    'platform_change_password_view'
+                    if admin['must_change_password']
+                    else 'platform_dashboard'
+                )
+                return redirect(url_for(destination))
+            flash('Platform sign-in failed. Check your credentials.', 'error')
+        return render_template('platform_login.html')
+
+    @app.route('/platform/change-password', methods=['GET', 'POST'])
+    def platform_change_password_view():
+        admin = current_platform_admin()
+        if not admin:
+            return redirect(url_for('platform_login_view'))
+
+        if request.method == 'POST':
+            password = request.form.get('password', '')
+            confirm = request.form.get('confirm', '')
+
+            if len(password) < 12:
+                flash('Your platform password must contain at least 12 characters.', 'error')
+            elif password != confirm:
+                flash('The password fields do not match.', 'error')
+            elif not set_platform_admin_password(admin['id'], password):
+                flash('The password could not be updated. Please try again.', 'error')
+            else:
+                flash('Your platform password has been updated.', 'success')
+                return redirect(url_for('platform_dashboard'))
+
+        return render_template('platform_change_password.html', admin=admin)
+
+    @app.post('/platform/logout')
+    @platform_admin_required
+    def platform_logout_view():
+        platform_logout()
+        return redirect(url_for('platform_login_view'))
+
+    @app.get('/platform/dashboard')
+    @platform_admin_required
+    def platform_dashboard():
+        stats = {
+            'organisations': row("SELECT COUNT(*) AS total FROM organisations")['total'],
+            'pending_organisations': row("SELECT COUNT(*) AS total FROM organisations WHERE status = 'pending'")['total'],
+            'active_subscriptions': row("SELECT COUNT(*) AS total FROM subscriptions WHERE status = 'active'")['total'],
+            'pending_payments': row("SELECT COUNT(*) AS total FROM subscription_payments WHERE status = 'pending'")['total']
+        }
+        organisations = rows(
+            "SELECT id, name, code, status, contact_email, created_at "
+            "FROM organisations ORDER BY created_at DESC LIMIT 10"
+        )
+        return render_template(
+            'platform_dashboard.html',
+            admin=current_platform_admin(),
+            stats=stats,
+            organisations=organisations
+        )
+
+    @app.get('/platform/organisations')
+    @platform_admin_required
+    def platform_organisations():
+        organisations = rows("SELECT * FROM organisations ORDER BY created_at DESC")
+        return render_template(
+            'platform_organisations.html',
+            admin=current_platform_admin(),
+            organisations=organisations
+        )
+
+    @app.post('/platform/organisations/<int:organisation_id>/<action>')
+    @platform_admin_required
+    def platform_organisation_action(organisation_id, action):
+        transitions = {
+            'approve': ('pending', 'active'),
+            'reject': ('pending', 'rejected'),
+            'suspend': ('active', 'suspended'),
+            'reactivate': ('suspended', 'active'),
+        }
+        if action not in transitions:
+            abort(400)
+
+        expected, new_status = transitions[action]
+        organisation = row(
+            "SELECT id, name, status FROM organisations WHERE id=?",
+            (organisation_id,)
+        )
+        if not organisation:
+            abort(404)
+        if organisation['status'] != expected:
+            flash("Invalid organisation status transition.", 'error')
+            return redirect(url_for('platform_organisations'))
+
+        admin = current_platform_admin()
+        timestamp = now()
+        db = get_db()
+
+        if action == 'approve':
+            db.execute(
+                "UPDATE organisations SET status=?, approved_at=?, approved_by=? WHERE id=? AND status=?",
+                (new_status, timestamp, admin['id'], organisation_id, expected)
+            )
+        elif action == 'suspend':
+            db.execute(
+                "UPDATE organisations SET status=?, suspended_at=? WHERE id=? AND status=?",
+                (new_status, timestamp, organisation_id, expected)
+            )
+        else:
+            db.execute(
+                "UPDATE organisations SET status=?, suspended_at=NULL WHERE id=? AND status=?",
+                (new_status, organisation_id, expected)
+            )
+
+        updated = row("SELECT status FROM organisations WHERE id=?", (organisation_id,))
+        if not updated or updated['status'] != new_status:
+            db.rollback()
+            flash("Organisation status was not changed.", 'error')
+            return redirect(url_for('platform_organisations'))
+
+        db.execute(
+            """INSERT INTO platform_audit_logs
+            (actor_admin_id, action, target_type, target_id, details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                admin['id'], f'organisation_{action}', 'organisation',
+                str(organisation_id),
+                f"{organisation['name']}: {expected} -> {new_status}",
+                timestamp
+            )
+        )
+        db.commit()
+        flash(f"{organisation['name']} is now {new_status}.", 'success')
+        return redirect(url_for('platform_organisations'))
+
+
+    @app.route('/register', methods=['GET', 'POST'])
+    def register_organisation():
+        if request.method == 'GET':
+            return render_template('register.html')
+
+        organisation_name = request.form.get('organisation_name', '').strip()
+        contact_name = request.form.get('contact_name', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        phone = request.form.get('phone', '').strip()
+        password = request.form.get('password', '')
+        password_confirmation = request.form.get('password_confirmation', '')
+
+        if not organisation_name or not contact_name or not email:
+            flash('Complete all required organisation and contact fields.', 'error')
+            return render_template('register.html')
+
+        if len(organisation_name) > 150 or len(contact_name) > 150:
+            flash('Organisation and contact names must be 150 characters or fewer.', 'error')
+            return render_template('register.html')
+
+        if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+            flash('Enter a valid email address.', 'error')
+            return render_template('register.html')
+
+        if len(password) < 12:
+            flash('Your password must contain at least 12 characters.', 'error')
+            return render_template('register.html')
+
+        if password != password_confirmation:
+            flash('The password confirmation does not match.', 'error')
+            return render_template('register.html')
+
+        db = get_db()
+        try:
+            organisation_code = None
+            for _ in range(10):
+                candidate = 'ORG-' + secrets.token_hex(5).upper()
+                if not row(
+                    'SELECT id FROM organisations WHERE code=?',
+                    (candidate,)
+                ):
+                    organisation_code = candidate
+                    break
+
+            if not organisation_code:
+                raise RuntimeError('Could not generate a unique organisation code.')
+
+            timestamp = now()
+            db.execute(
+                """
+                INSERT INTO organisations
+                    (name, code, status, contact_name, contact_email,
+                     contact_phone, created_at)
+                VALUES (?, ?, 'pending', ?, ?, ?, ?)
+                """,
+                (
+                    organisation_name, organisation_code, contact_name,
+                    email, phone or None, timestamp
+                )
+            )
+
+            organisation = row(
+                'SELECT id FROM organisations WHERE code=?',
+                (organisation_code,)
+            )
+            if not organisation:
+                raise RuntimeError('Organisation creation could not be verified.')
+
+            organisation_id = organisation['id']
+            db.execute(
+                """
+                INSERT INTO users
+                    (organisation_id, full_name, email, phone, password_hash,
+                     role, is_active, must_change_password, created_at)
+                VALUES (?, ?, ?, ?, ?, 'admin', 0, 0, ?)
+                """,
+                (
+                    organisation_id, contact_name, email, phone or None,
+                    generate_password_hash(password), timestamp
+                )
+            )
+
+            owner = row(
+                'SELECT id FROM users WHERE organisation_id=? AND email=?',
+                (organisation_id, email)
+            )
+            if not owner:
+                raise RuntimeError('Organisation owner creation could not be verified.')
+
+            db.execute(
+                """
+                INSERT INTO organisation_owners
+                    (organisation_id, user_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (organisation_id, owner['id'], timestamp)
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        return render_template(
+            'registration_submitted.html',
+            organisation_name=organisation_name,
+            organisation_code=organisation_code
+        )
+
     @app.route('/login',methods=['GET','POST'])
     def login_view():
         if request.method=='POST':
-            user=login(request.form.get('email',''),request.form.get('password',''))
+            user=login(
+                request.form.get('organisation_code', ''),
+                request.form.get('email', ''),
+                request.form.get('password', '')
+            )
             if not user: flash('Sign-in failed. Check your credentials or ask an administrator to activate your account.','error')
             else:
                 login_user(user); audit(user['id'],'login','user',str(user['id']))
@@ -131,6 +431,41 @@ def create_app(test_config=None):
                 "WHERE t.class_id=? ORDER BY t.closes_at LIMIT 5",
                 (profile['class_id'],)
             )
+            released_results = rows(
+                """
+                SELECT
+                    s.id AS submission_id,
+                    t.title,
+                    t.max_marks,
+                    su.name AS subject_name,
+                    sr.released_at,
+                    COALESCE(mt.total_awarded, 0) AS marks_awarded
+                FROM submissions s
+                JOIN submission_releases sr
+                  ON sr.submission_id=s.id
+                 AND sr.organisation_id=s.organisation_id
+                JOIN tests t
+                  ON t.id=s.test_id
+                 AND t.organisation_id=s.organisation_id
+                JOIN subjects su
+                  ON su.id=t.subject_id
+                 AND su.organisation_id=t.organisation_id
+                LEFT JOIN (
+                    SELECT submission_id, organisation_id,
+                           SUM(marks_awarded) AS total_awarded
+                    FROM marks
+                    GROUP BY submission_id, organisation_id
+                ) mt
+                  ON mt.submission_id=s.id
+                 AND mt.organisation_id=s.organisation_id
+                WHERE s.student_id=?
+                  AND s.organisation_id=?
+                  AND s.status='Submitted'
+                ORDER BY sr.released_at DESC
+                LIMIT 10
+                """,
+                (u['id'], u['organisation_id'])
+            )
             resources = rows(
                 "SELECT r.*,c.name class_name,s.name subject_name "
                 "FROM resources r JOIN classes c ON c.id=r.class_id "
@@ -145,6 +480,7 @@ def create_app(test_config=None):
                 upcoming=upcoming,
                 notices=notices,
                 tests=tests,
+                released_results=released_results,
                 resources=resources
             )
 
@@ -281,20 +617,33 @@ def create_app(test_config=None):
             return redirect(url_for('students'))
 
         db = get_db()
+        organisation_id = current_user()["organisation_id"]
 
-        if not row("SELECT id FROM classes WHERE id = ?", (class_id,)):
+        if not row(
+            "SELECT id FROM classes WHERE id = ? AND organisation_id = ?",
+            (class_id, organisation_id)
+        ):
             flash('Select a valid class.', 'error')
             return redirect(url_for('students'))
 
-        if row("SELECT id FROM users WHERE lower(email) = lower(?)", (email,)):
+        if row(
+            "SELECT id FROM users WHERE lower(email) = lower(?) AND organisation_id = ?",
+            (email, organisation_id)
+        ):
             flash('That email address is already registered.', 'error')
             return redirect(url_for('students'))
 
-        if row("SELECT user_id FROM student_profiles WHERE lower(admission_no) = lower(?)", (admission_no,)):
+        if row(
+            "SELECT user_id FROM student_profiles WHERE lower(admission_no) = lower(?) AND organisation_id = ?",
+            (admission_no, organisation_id)
+        ):
             flash('That admission number is already in use.', 'error')
             return redirect(url_for('students'))
 
-        if row("SELECT id FROM payments WHERE lower(reference) = lower(?)", (reference,)):
+        if row(
+            "SELECT id FROM payments WHERE lower(reference) = lower(?) AND organisation_id = ?",
+            (reference, organisation_id)
+        ):
             flash('That payment reference is already recorded.', 'error')
             return redirect(url_for('students'))
 
@@ -302,31 +651,38 @@ def create_app(test_config=None):
             db.execute("""
                 INSERT INTO users
                 (full_name, email, phone, password_hash, role,
-                 is_active, must_change_password, created_at)
-                VALUES (?, ?, ?, ?, 'student', 0, 0, ?)
+                 is_active, must_change_password, created_at, organisation_id)
+                VALUES (?, ?, ?, ?, 'student', 0, 0, ?, ?)
             """, (
                 full_name,
                 email,
                 phone,
                 generate_password_hash(password),
-                now()
+                now(),
+                organisation_id
             ))
 
-            student = row("SELECT id FROM users WHERE lower(email) = lower(?)", (email,))
+            student = row(
+                "SELECT id FROM users WHERE lower(email) = lower(?) AND organisation_id = ?",
+                (email, organisation_id)
+            )
             student_id = student['id']
 
             db.execute("""
                 INSERT INTO student_profiles
-                (user_id, class_id, admission_no, guardian_contact)
-                VALUES (?, ?, ?, ?)
-            """, (student_id, class_id, admission_no, guardian_contact or None))
+                (user_id, class_id, admission_no, guardian_contact, organisation_id)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                student_id, class_id, admission_no,
+                guardian_contact or None, organisation_id
+            ))
 
             db.execute("""
                 INSERT INTO payments
                 (student_id, amount, currency, reference, status,
-                 verified_by, verified_at)
-                VALUES (?, ?, 'UGX', ?, 'Pending', NULL, NULL)
-            """, (student_id, amount, reference))
+                 verified_by, verified_at, organisation_id)
+                VALUES (?, ?, 'UGX', ?, 'Pending', NULL, NULL, ?)
+            """, (student_id, amount, reference, organisation_id))
 
             db.commit()
 
@@ -665,7 +1021,9 @@ def create_app(test_config=None):
     @admin_required
     def grant_resource_permissions():
         db = get_db()
-        actor_id = current_user()['id']
+        user = current_user()
+        actor_id = user['id']
+        organisation_id = user['organisation_id']
 
         try:
             class_id = int(request.form.get('class_id', ''))
@@ -684,7 +1042,7 @@ def create_app(test_config=None):
             flash('Select a valid class, at least one student and at least one resource.', 'error')
             return redirect(url_for('resource_permissions'))
 
-        if not row("SELECT id FROM classes WHERE id=?", (class_id,)):
+        if not row("SELECT id FROM classes WHERE id=? AND organisation_id=?", (class_id, organisation_id)):
             flash('The selected class was not found. No permissions were changed.', 'error')
             return redirect(url_for('resource_permissions'))
 
@@ -694,8 +1052,9 @@ def create_app(test_config=None):
                 SELECT u.id FROM users u
                 JOIN student_profiles sp ON sp.user_id=u.id
                 WHERE u.id=? AND u.role='student' AND sp.class_id=?
+                  AND u.organisation_id=? AND sp.organisation_id=?
                 """,
-                (student_id, class_id)
+                (student_id, class_id, organisation_id, organisation_id)
             )
             if not valid_student:
                 flash('No permissions were changed. A selected student is not in this class.', 'error')
@@ -705,9 +1064,9 @@ def create_app(test_config=None):
             valid_resource = row(
                 """
                 SELECT id FROM resources
-                WHERE id=? AND class_id=? AND archived=0
+                WHERE id=? AND class_id=? AND archived=0 AND organisation_id=?
                 """,
-                (resource_id, class_id)
+                (resource_id, class_id, organisation_id)
             )
             if not valid_resource:
                 flash('No permissions were changed. A selected resource is unavailable or belongs to another class.', 'error')
@@ -722,10 +1081,10 @@ def create_app(test_config=None):
                     existing = row(
                         """
                         SELECT id FROM resource_access_grants
-                        WHERE student_id=? AND resource_id=? AND revoked_at IS NULL
+                        WHERE student_id=? AND resource_id=? AND revoked_at IS NULL AND organisation_id=?
                         LIMIT 1
                         """,
-                        (student_id, resource_id)
+                        (student_id, resource_id, organisation_id)
                     )
 
                     if existing:
@@ -736,17 +1095,17 @@ def create_app(test_config=None):
                     db.execute(
                         """
                         INSERT INTO resource_access_grants
-                        (student_id, resource_id, granted_by, granted_at)
-                        VALUES (?, ?, ?, ?)
+                        (student_id, resource_id, granted_by, granted_at, organisation_id)
+                        VALUES (?, ?, ?, ?, ?)
                         """,
-                        (student_id, resource_id, actor_id, stamp)
+                        (student_id, resource_id, actor_id, stamp, organisation_id)
                     )
 
                     db.execute(
                         """
                         INSERT INTO audit_logs
-                        (actor_id, action, target_type, target_id, details, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (actor_id, action, target_type, target_id, details, created_at, organisation_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             actor_id,
@@ -754,7 +1113,8 @@ def create_app(test_config=None):
                             'resource',
                             str(resource_id),
                             f'Bulk download access granted to student ID {student_id}',
-                            stamp
+                            stamp,
+                            organisation_id
                         )
                     )
                     created += 1
@@ -775,7 +1135,9 @@ def create_app(test_config=None):
     @admin_required
     def revoke_resource_permissions():
         db = get_db()
-        actor_id = current_user()['id']
+        user = current_user()
+        actor_id = user['id']
+        organisation_id = user['organisation_id']
 
         try:
             class_id = int(request.form.get('class_id', ''))
@@ -791,7 +1153,7 @@ def create_app(test_config=None):
             flash('Select a valid class and at least one active permission to revoke.', 'error')
             return redirect(url_for('resource_permissions'))
 
-        if not row("SELECT id FROM classes WHERE id=?", (class_id,)):
+        if not row("SELECT id FROM classes WHERE id=? AND organisation_id=?", (class_id, organisation_id)):
             flash('The selected class was not found. No permissions were changed.', 'error')
             return redirect(url_for('resource_permissions'))
 
@@ -802,10 +1164,13 @@ def create_app(test_config=None):
                 FROM resource_access_grants g
                 JOIN resources r ON r.id=g.resource_id
                 JOIN student_profiles sp ON sp.user_id=g.student_id
+                JOIN users u ON u.id=g.student_id
                 WHERE g.id=? AND g.revoked_at IS NULL
                   AND r.class_id=? AND sp.class_id=?
+                  AND g.organisation_id=? AND r.organisation_id=?
+                  AND sp.organisation_id=? AND u.organisation_id=?
                 """,
-                (grant_id, class_id, class_id)
+                (grant_id, class_id, class_id, organisation_id, organisation_id, organisation_id, organisation_id)
             )
             if not valid_grant:
                 flash('No permissions were revoked. One or more selected permissions are invalid or no longer active.', 'error')
@@ -818,16 +1183,16 @@ def create_app(test_config=None):
                     """
                     UPDATE resource_access_grants
                     SET revoked_by=?, revoked_at=?
-                    WHERE id=? AND revoked_at IS NULL
+                    WHERE id=? AND organisation_id=? AND revoked_at IS NULL
                     """,
-                    (actor_id, stamp, grant_id)
+                    (actor_id, stamp, grant_id, organisation_id)
                 )
 
                 db.execute(
                     """
                     INSERT INTO audit_logs
-                    (actor_id, action, target_type, target_id, details, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    (actor_id, action, target_type, target_id, details, created_at, organisation_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         actor_id,
@@ -835,7 +1200,8 @@ def create_app(test_config=None):
                         'resource_access_grant',
                         str(grant_id),
                         'Bulk resource download permission revoked',
-                        stamp
+                        stamp,
+                        organisation_id
                     )
                 )
 
@@ -903,6 +1269,78 @@ def create_app(test_config=None):
             )
         else: resources=rows('SELECT r.*,c.name class_name,s.name subject_name,u.full_name uploader FROM resources r JOIN classes c ON c.id=r.class_id JOIN subjects s ON s.id=r.subject_id LEFT JOIN users u ON u.id=r.uploaded_by WHERE r.archived=0 ORDER BY r.created_at DESC')
         return render_template('library.html',resources=resources,profile=profile,requests=rows('SELECT dr.*,u.full_name,r.title FROM download_requests dr JOIN users u ON u.id=dr.student_id JOIN resources r ON r.id=dr.resource_id ORDER BY dr.id DESC') if u['role']=='admin' else [])
+    def save_assessment_image(upload, organisation_id, category):
+        if not upload or not upload.filename:
+            return None, None
+
+        if category not in {'question_references', 'answer_drawings'}:
+            return None, 'Invalid assessment image category.'
+
+        original = secure_filename(upload.filename)
+        extension = original.rsplit('.', 1)[-1].lower() if '.' in original else ''
+
+        if extension not in {'png', 'jpg', 'jpeg'}:
+            return None, 'Choose a PNG, JPG or JPEG image.'
+
+        content = upload.stream.read(25 * 1024 * 1024 + 1)
+
+        if len(content) > 25 * 1024 * 1024:
+            return None, 'The image must be 25 MB or smaller.'
+
+        valid = (
+            extension == 'png' and content.startswith(bytes.fromhex('89504e470d0a1a0a'))
+        ) or (
+            extension in {'jpg', 'jpeg'} and content.startswith(bytes.fromhex('ffd8ff'))
+        )
+
+        if not valid:
+            return None, 'The uploaded image is invalid.'
+
+        if not all(os.getenv(key) for key in (
+            'CLOUDINARY_CLOUD_NAME',
+            'CLOUDINARY_API_KEY',
+            'CLOUDINARY_API_SECRET'
+        )):
+            return None, 'Private assessment image storage is not configured.'
+
+        public_id = (
+            f'hsh_assessments/org_{organisation_id}/{category}/'
+            f'{secrets.token_hex(16)}'
+        )
+
+        try:
+            result = cloudinary.uploader.upload(
+                io.BytesIO(content),
+                resource_type='image',
+                type='authenticated',
+                public_id=public_id,
+                format=extension,
+                overwrite=False
+            )
+            return 'cld_assessment_' + result.get('public_id', public_id), None
+        except Exception:
+            app.logger.exception('Private assessment image upload failed')
+            return None, 'Could not upload the image. Please try again.'
+
+    def remove_assessment_image(storage_key):
+        prefix = 'cld_assessment_'
+
+        if not storage_key or not storage_key.startswith(prefix):
+            return
+
+        public_id = storage_key[len(prefix):]
+
+        try:
+            cloudinary.uploader.destroy(
+                public_id,
+                resource_type='image',
+                type='authenticated',
+                invalidate=True
+            )
+        except Exception:
+            app.logger.exception(
+                'Private assessment image cleanup failed'
+            )
     def save_resource_pdf(upload):
         if not all(os.getenv(key) for key in (
             'CLOUDINARY_CLOUD_NAME',
@@ -980,6 +1418,26 @@ def create_app(test_config=None):
             type='authenticated',
             expires_at=expires_at,
             attachment=attachment
+        )
+
+    def assessment_image_url(storage_key):
+        prefix = 'cld_assessment_'
+        if not storage_key or not storage_key.startswith(prefix):
+            abort(404)
+
+        public_id = storage_key[len(prefix):]
+        extension = Path(public_id).suffix.lower().lstrip('.')
+        if extension not in {'png', 'jpg', 'jpeg'}:
+            abort(404)
+
+        expires_at = int(datetime.now(timezone.utc).timestamp()) + 3600
+        return cloudinary.utils.private_download_url(
+            public_id,
+            extension,
+            resource_type='image',
+            type='authenticated',
+            expires_at=expires_at,
+            attachment=False
         )
 
     def resource_file_details(resource):
@@ -1186,6 +1644,57 @@ def create_app(test_config=None):
             download_name=secure_filename(display_name),
             conditional=True
         )
+
+    @app.get('/assessment-image/<kind>/<int:image_id>')
+    @role_required('admin', 'teacher', 'student')
+    def view_assessment_image(kind, image_id):
+        user = current_user()
+        organisation_id = user['organisation_id']
+
+        if kind == 'reference':
+            image = row(
+                """
+                SELECT i.storage_key, t.class_id
+                FROM question_reference_images i
+                JOIN questions q ON q.id = i.question_id
+                    AND q.organisation_id = i.organisation_id
+                JOIN tests t ON t.id = q.test_id
+                    AND t.organisation_id = q.organisation_id
+                WHERE i.id = ? AND i.organisation_id = ?
+                """,
+                (image_id, organisation_id)
+            )
+
+        elif kind == 'drawing':
+            image = row(
+                """
+                SELECT i.storage_key, s.student_id, t.class_id
+                FROM answer_drawings i
+                JOIN answers a ON a.id = i.answer_id
+                    AND a.organisation_id = i.organisation_id
+                JOIN submissions s ON s.id = a.submission_id
+                    AND s.organisation_id = a.organisation_id
+                JOIN tests t ON t.id = s.test_id
+                    AND t.organisation_id = s.organisation_id
+                WHERE i.id = ? AND i.organisation_id = ?
+                """,
+                (image_id, organisation_id)
+            )
+
+        else:
+            abort(404)
+
+        if not image:
+            abort(404)
+
+        if user['role'] == 'student':
+            assigned_student(class_id=image['class_id'])
+
+            if kind == 'drawing' and image['student_id'] != user['id']:
+                abort(403)
+
+        return redirect(assessment_image_url(image['storage_key']))
+
     @app.route('/timetable',methods=['GET','POST'])
     @role_required('admin','teacher','student')
     def timetable():
@@ -1207,7 +1716,7 @@ def create_app(test_config=None):
                     INSERT INTO lessons
                     (title, class_id, subject_id, teacher_id,
                      starts_at, ends_at, meet_url, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     RETURNING id
                     """,
                     (
@@ -1263,19 +1772,34 @@ def create_app(test_config=None):
     def tests():
         u = current_user()
         profile = assigned_student() if u['role'] == 'student' else None
-
         if request.method == 'POST':
             if u['role'] == 'student':
                 abort(403)
 
             db = get_db()
+            organisation_id = u['organisation_id']
+
+            # Never trust class or subject IDs supplied by the browser.
+            valid_class = row(
+                'SELECT id FROM classes WHERE id=? AND organisation_id=?',
+                (request.form['class_id'], organisation_id)
+            )
+            valid_subject = row(
+                'SELECT id FROM subjects WHERE id=? AND organisation_id=?',
+                (request.form['subject_id'], organisation_id)
+            )
+
+            if not valid_class or not valid_subject:
+                flash('Select a valid class and subject.', 'error')
+                return redirect(url_for('tests'))
 
             tid = db.execute(
                 """
                 INSERT INTO tests
                 (title, instructions, class_id, subject_id, topic,
-                 opens_at, closes_at, max_marks, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 opens_at, closes_at, max_marks, created_by, created_at,
+                 organisation_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (
@@ -1288,7 +1812,8 @@ def create_app(test_config=None):
                     request.form['closes_at'],
                     request.form['max_marks'],
                     u['id'],
-                    now()
+                    now(),
+                    organisation_id
                 )
             ).fetchone()['id']
 
@@ -1303,10 +1828,19 @@ def create_app(test_config=None):
                     db.execute(
                         """
                         INSERT INTO questions
-                        (test_id, question_number, question_text, marks, answer_type)
-                        VALUES (?, ?, ?, ?, ?)
+                        (test_id, question_number, question_text, marks,
+                         answer_type, organisation_id, allow_paper_upload)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (tid, i, question_text, request.form.get(f'marks_{i}', 1), 'long')
+                        (
+                            tid,
+                            i,
+                            question_text,
+                            request.form.get(f'marks_{i}', 1),
+                            'long',
+                            organisation_id,
+                            1 if request.form.get(f'allow_paper_upload_{i}') == 'on' else 0
+                        )
                     )
 
             db.commit()
@@ -1320,23 +1854,28 @@ def create_app(test_config=None):
             FROM tests t
             JOIN classes c ON c.id = t.class_id
             JOIN subjects s ON s.id = t.subject_id
-            """ + ('WHERE t.class_id=? ' if profile else '') + 'ORDER BY t.closes_at',
-            (profile['class_id'],) if profile else ()
+            WHERE t.organisation_id=?
+            """ + ('AND t.class_id=? ' if profile else '') + 'ORDER BY t.closes_at',
+            (u['organisation_id'], profile['class_id']) if profile
+            else (u['organisation_id'],)
         )
 
         return render_template('tests.html', tests=ts, profile=profile)
     @app.route('/test/<int:test_id>',methods=['GET','POST'])
     @student_required
     def take_test(test_id):
+        u = current_user()
+        organisation_id = u['organisation_id']
+
         t = row(
             """
             SELECT t.*, c.name class_name, s.name subject_name
             FROM tests t
             JOIN classes c ON c.id = t.class_id
             JOIN subjects s ON s.id = t.subject_id
-            WHERE t.id = ?
+            WHERE t.id = ? AND t.organisation_id = ?
             """,
-            (test_id,)
+            (test_id, organisation_id)
         )
 
         if not t:
@@ -1345,14 +1884,21 @@ def create_app(test_config=None):
         assigned_student(class_id=t['class_id'])
 
         qs = rows(
-            'SELECT * FROM questions WHERE test_id=? ORDER BY question_number',
-            (test_id,)
+            """
+            SELECT * FROM questions
+            WHERE test_id=? AND organisation_id=?
+            ORDER BY question_number
+            """,
+            (test_id, organisation_id)
         )
 
         db = get_db()
         sub = row(
-            'SELECT * FROM submissions WHERE test_id=? AND student_id=?',
-            (test_id, current_user()['id'])
+            """
+            SELECT * FROM submissions
+            WHERE test_id=? AND student_id=? AND organisation_id=?
+            """,
+            (test_id, u['id'], organisation_id)
         )
 
         if request.method == 'POST':
@@ -1362,6 +1908,18 @@ def create_app(test_config=None):
                 upload = request.files.get('script_file')
                 uploaded_name = None
                 upload_error = None
+                new_assessment_images = []
+                assessment_uploads = []
+                for q in qs:
+                    if q['allow_paper_upload']:
+                        files = request.files.getlist(
+                            f"paper_drawings_{q['id']}"
+                        )
+                        for image_file in files:
+                            if image_file and image_file.filename:
+                                assessment_uploads.append(
+                                    (q, image_file, 'paper')
+                                )
 
                 if upload and upload.filename:
                     original_name = secure_filename(upload.filename)
@@ -1390,6 +1948,44 @@ def create_app(test_config=None):
                         upload_path = Path(app.config['UPLOAD_DIR']) / uploaded_name
                         upload_path.write_bytes(content)
 
+                # Upload each question's images to private Cloudinary storage.
+                if not upload_error:
+                    for q, image_file, _ in assessment_uploads:
+                        storage_key, image_error = save_assessment_image(
+                            image_file,
+                            organisation_id,
+                            'answer_drawings'
+                        )
+
+                        if image_error:
+                            upload_error = image_error
+                            break
+
+                        new_assessment_images.append(
+                            (
+                                q,
+                                storage_key,
+                                secure_filename(image_file.filename)
+                            )
+                        )
+
+                # Clean up Cloudinary uploads if any image fails validation.
+                if upload_error:
+                    for _, storage_key, _ in new_assessment_images:
+                        public_id = storage_key.removeprefix(
+                            'cld_assessment_'
+                        )
+                        try:
+                            cloudinary.uploader.destroy(
+                                public_id,
+                                resource_type='image',
+                                type='authenticated'
+                            )
+                        except Exception:
+                            app.logger.exception(
+                                'Assessment image cleanup failed'
+                            )
+
                 if upload_error:
                     flash(upload_error, 'error')
                 else:
@@ -1397,11 +1993,11 @@ def create_app(test_config=None):
                         sid = db.execute(
                             """
                             INSERT INTO submissions
-                            (test_id, student_id, status, updated_at)
-                            VALUES (?, ?, ?, ?)
+                            (test_id, student_id, status, updated_at, organisation_id)
+                            VALUES (?, ?, ?, ?, ?)
                             RETURNING id
                             """,
-                            (test_id, current_user()['id'], 'Draft', now())
+                            (test_id, u['id'], 'Draft', now(), organisation_id)
                         ).fetchone()['id']
                     else:
                         sid = sub['id']
@@ -1410,8 +2006,8 @@ def create_app(test_config=None):
                         db.execute(
                             """
                             INSERT INTO answers
-                            (submission_id, question_id, answer_text, uploaded_file)
-                            VALUES (?, ?, ?, ?)
+                            (submission_id, question_id, answer_text, uploaded_file, organisation_id)
+                            VALUES (?, ?, ?, ?, ?)
                             ON CONFLICT(submission_id, question_id)
                             DO UPDATE SET
                                 answer_text=excluded.answer_text,
@@ -1424,7 +2020,53 @@ def create_app(test_config=None):
                                 sid,
                                 q['id'],
                                 request.form.get(f"answer_{q['id']}", ''),
-                                uploaded_name
+                                uploaded_name,
+                                organisation_id
+                            )
+                        )
+
+                    # Link uploaded images to their corresponding answers.
+                    for q, storage_key, original_filename in new_assessment_images:
+                        answer = row(
+                            """
+                            SELECT id FROM answers
+                            WHERE submission_id=?
+                              AND question_id=?
+                              AND organisation_id=?
+                            """,
+                            (sid, q['id'], organisation_id)
+                        )
+
+                        if not answer:
+                            raise RuntimeError(
+                                'Could not find the answer for an uploaded image.'
+                            )
+
+                        next_page = row(
+                            """
+                            SELECT COALESCE(MAX(page_number), 0) + 1 AS next_page
+                            FROM answer_drawings
+                            WHERE answer_id=? AND organisation_id=?
+                            """,
+                            (answer['id'], organisation_id)
+                        )['next_page']
+
+                        db.execute(
+                            """
+                            INSERT INTO answer_drawings
+                            (answer_id, organisation_id, storage_key,
+                             original_filename, page_number,
+                             uploaded_by, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                answer['id'],
+                                organisation_id,
+                                storage_key,
+                                original_filename,
+                                next_page,
+                                u['id'],
+                                now()
                             )
                         )
 
@@ -1438,9 +2080,9 @@ def create_app(test_config=None):
                         """
                         UPDATE submissions
                         SET status=?, submitted_at=?, updated_at=?
-                        WHERE id=?
+                        WHERE id=? AND organisation_id=?
                         """,
-                        (status, now() if status == 'Submitted' else None, now(), sid)
+                        (status, now() if status == 'Submitted' else None, now(), sid, organisation_id)
                     )
 
                     db.commit()
@@ -1458,11 +2100,11 @@ def create_app(test_config=None):
                         'success'
                     )
 
-                    sub = row('SELECT * FROM submissions WHERE id=?', (sid,))
+                    sub = row('SELECT * FROM submissions WHERE id=? AND organisation_id=?', (sid, organisation_id))
 
         answers = {
             x['question_id']: x['answer_text']
-            for x in rows('SELECT * FROM answers WHERE submission_id=?', (sub['id'],))
+            for x in rows('SELECT * FROM answers WHERE submission_id=? AND organisation_id=?', (sub['id'], organisation_id))
         } if sub else {}
 
         script_file = None
@@ -1471,28 +2113,29 @@ def create_app(test_config=None):
                 '''
                 SELECT uploaded_file
                 FROM answers
-                WHERE submission_id=? AND uploaded_file IS NOT NULL
+                WHERE submission_id=? AND organisation_id=?
+                  AND uploaded_file IS NOT NULL
                 LIMIT 1
                 ''',
-                (sub['id'],)
+                (sub['id'], organisation_id)
             )
             script_file = script_row['uploaded_file'] if script_row else None
 
         test_download_ready = False
 
         release_record = row(
-            'SELECT submission_id FROM submission_releases WHERE submission_id=?',
-            (sub['id'],)
+            'SELECT submission_id FROM submission_releases WHERE submission_id=? AND organisation_id=?',
+            (sub['id'], organisation_id)
         ) if sub else None
 
         if sub and sub['status'] == 'Submitted' and release_record:
             guide = row(
-                'SELECT id FROM test_marking_guides WHERE test_id=?',
-                (test_id,)
+                'SELECT id FROM test_marking_guides WHERE test_id=? AND organisation_id=?',
+                (test_id, organisation_id)
             )
             marked_count = row(
-                'SELECT COUNT(*) AS total FROM marks WHERE submission_id=?',
-                (sub['id'],)
+                'SELECT COUNT(*) AS total FROM marks WHERE submission_id=? AND organisation_id=?',
+                (sub['id'], organisation_id)
             )['total']
 
             test_download_ready = bool(guide) and marked_count == len(qs) and len(qs) > 0
@@ -1511,8 +2154,8 @@ def create_app(test_config=None):
     @student_required
     def request_test_download(submission_id):
         sub = row(
-            'SELECT test_id FROM submissions WHERE id=? AND student_id=?',
-            (submission_id, current_user()['id'])
+            'SELECT test_id FROM submissions WHERE id=? AND student_id=? AND organisation_id=?',
+            (submission_id, current_user()['id'], current_user()['organisation_id'])
         )
         if not sub:
             abort(404)
@@ -1524,8 +2167,8 @@ def create_app(test_config=None):
     @staff_required
     def view_submission_script(submission_id):
         submission = row(
-            'SELECT id FROM submissions WHERE id=? AND status=?',
-            (submission_id, 'Submitted')
+            'SELECT id FROM submissions WHERE id=? AND status=? AND organisation_id=?',
+            (submission_id, 'Submitted', current_user()['organisation_id'])
         )
         if not submission:
             abort(404)
@@ -1534,10 +2177,10 @@ def create_app(test_config=None):
             """
             SELECT uploaded_file
             FROM answers
-            WHERE submission_id=? AND uploaded_file IS NOT NULL
-            LIMIT 1
+            WHERE submission_id=? AND organisation_id=?
+              AND uploaded_file IS NOT NULL
             """,
-            (submission_id,)
+            (submission_id, current_user()['organisation_id'])
         )
 
         if not script or not script['uploaded_file']:
@@ -1574,7 +2217,27 @@ def create_app(test_config=None):
 
     @app.get('/marking')
     @staff_required
-    def marking(): return render_template('marking.html',submissions=rows("SELECT s.*,t.title test_title,u.full_name student,c.name class_name FROM submissions s JOIN tests t ON t.id=s.test_id JOIN users u ON u.id=s.student_id JOIN student_profiles sp ON sp.user_id=u.id JOIN classes c ON c.id=sp.class_id WHERE s.status='Submitted' ORDER BY s.submitted_at"))
+    def marking():
+        organisation_id = current_user()['organisation_id']
+        submissions = rows(
+            """
+            SELECT s.*, t.title test_title, u.full_name student,
+                   c.name class_name
+            FROM submissions s
+            JOIN tests t
+                ON t.id = s.test_id AND t.organisation_id = s.organisation_id
+            JOIN users u
+                ON u.id = s.student_id AND u.organisation_id = s.organisation_id
+            JOIN student_profiles sp
+                ON sp.user_id = u.id AND sp.organisation_id = s.organisation_id
+            JOIN classes c
+                ON c.id = sp.class_id AND c.organisation_id = s.organisation_id
+            WHERE s.status = 'Submitted' AND s.organisation_id = ?
+            ORDER BY s.submitted_at
+            """,
+            (organisation_id,)
+        )
+        return render_template('marking.html', submissions=submissions)
     @app.route('/mark/<int:submission_id>',methods=['GET','POST'])
     @staff_required
     def mark(submission_id):
@@ -1582,11 +2245,11 @@ def create_app(test_config=None):
             """
             SELECT s.*, t.title test_title, t.max_marks, u.full_name student
             FROM submissions s
-            JOIN tests t ON t.id = s.test_id
-            JOIN users u ON u.id = s.student_id
-            WHERE s.id = ?
+            JOIN tests t ON t.id = s.test_id AND t.organisation_id = s.organisation_id
+            JOIN users u ON u.id = s.student_id AND u.organisation_id = s.organisation_id
+            WHERE s.id = ? AND s.organisation_id = ?
             """,
-            (submission_id,)
+            (submission_id, current_user()['organisation_id'])
         )
 
         if not sub:
@@ -1594,24 +2257,76 @@ def create_app(test_config=None):
 
         qs = rows(
             """
-            SELECT q.*, a.answer_text
+            SELECT
+                q.*,
+                a.id AS answer_id,
+                a.answer_text,
+                m.marks_awarded,
+                m.teacher_comment
             FROM questions q
             LEFT JOIN answers a
-                ON a.question_id = q.id AND a.submission_id = ?
+                ON a.question_id = q.id
+                AND a.submission_id = ?
+                AND a.organisation_id = q.organisation_id
+            LEFT JOIN marks m
+                ON m.question_id = q.id
+                AND m.submission_id = ?
+                AND m.organisation_id = q.organisation_id
             WHERE q.test_id = ?
+              AND q.organisation_id = ?
             ORDER BY q.question_number
             """,
-            (submission_id, sub['test_id'])
+            (
+                submission_id,
+                submission_id,
+                sub['test_id'],
+                current_user()['organisation_id']
+            )
         )
+
+        # Load all uploaded answer images for this submission.
+        answer_images = rows(
+            """
+            SELECT
+                i.id,
+                i.answer_id,
+                i.storage_key,
+                i.original_filename,
+                i.page_number
+            FROM answer_drawings i
+            JOIN answers a
+                ON a.id = i.answer_id
+                AND a.organisation_id = i.organisation_id
+            WHERE a.submission_id = ?
+              AND i.organisation_id = ?
+            ORDER BY i.answer_id, i.page_number, i.id
+            """,
+            (
+                submission_id,
+                current_user()['organisation_id']
+            )
+        )
+
+        images_by_answer = {}
+        for image in answer_images:
+            images_by_answer.setdefault(
+                image['answer_id'], []
+            ).append(image)
+
+        for question in qs:
+            question['uploaded_images'] = images_by_answer.get(
+                question['answer_id'], []
+            )
 
         script_row = row(
             '''
             SELECT uploaded_file
             FROM answers
-            WHERE submission_id=? AND uploaded_file IS NOT NULL
+            WHERE submission_id=? AND organisation_id=?
+              AND uploaded_file IS NOT NULL
             LIMIT 1
             ''',
-            (submission_id,)
+            (submission_id, current_user()['organisation_id'])
         )
         script_file = script_row['uploaded_file'] if script_row else None
         script_url = (
@@ -1620,11 +2335,180 @@ def create_app(test_config=None):
         )
 
         guide = row(
-            'SELECT * FROM test_marking_guides WHERE test_id=?',
-            (sub['test_id'],)
+            'SELECT * FROM test_marking_guides WHERE test_id=? AND organisation_id=?',
+            (sub['test_id'], current_user()['organisation_id'])
         )
 
+        # Load saved digital annotations for this submission.
+        saved_annotations = rows(
+            """
+            SELECT question_id, page_number, annotations_json
+            FROM answer_annotations
+            WHERE submission_id = ?
+              AND organisation_id = ?
+            ORDER BY question_id, page_number
+            """,
+            (
+                submission_id,
+                current_user()['organisation_id']
+            )
+        )
+
+        annotations_by_question = {}
+        initial_annotations = {}
+
+        for annotation in saved_annotations:
+            try:
+                annotation_items = json.loads(
+                    annotation['annotations_json'] or '[]'
+                )
+            except (TypeError, ValueError):
+                annotation_items = []
+
+            if not isinstance(annotation_items, list):
+                annotation_items = []
+
+            question_id = annotation['question_id']
+            page_number = annotation['page_number']
+
+            initial_annotations[
+                f"{question_id}:{page_number}"
+            ] = annotation_items
+
+            annotations_by_question.setdefault(
+                question_id, {}
+            )[page_number] = annotation_items
+
+        for question in qs:
+            question['saved_annotations'] = annotations_by_question.get(
+                question['id'], {}
+            )
+
         if request.method == 'POST':
+            db = get_db()
+
+            action = request.form.get('action', 'save')
+            if action not in ('save', 'release'):
+                abort(400)
+
+            organisation_id = current_user()['organisation_id']
+            released_at = now() if action == 'release' else None
+
+            # Validate every mark before writing any marks.
+            validated_marks = {}
+            for q in qs:
+                try:
+                    awarded = float(request.form.get(f"mark_{q['id']}", 0))
+                except (TypeError, ValueError):
+                    flash('Invalid mark entered. No marks were saved.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+                if awarded < 0 or awarded > float(q['marks']):
+                    flash('A mark is outside the allowed question marks.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+                validated_marks[q['id']] = awarded
+
+            # Validate digital annotations before any database writes.
+            raw_annotations = request.form.get('annotations_payload', '{}')
+
+            if len(raw_annotations) > 2_000_000:
+                flash('Annotation data is too large. No marks were saved.', 'error')
+                return redirect(url_for('mark', submission_id=submission_id))
+
+            try:
+                submitted_annotations = json.loads(raw_annotations or '{}')
+            except (TypeError, ValueError):
+                submitted_annotations = None
+
+            if not isinstance(submitted_annotations, dict) or len(submitted_annotations) > 500:
+                flash('Invalid annotation data. No marks were saved.', 'error')
+                return redirect(url_for('mark', submission_id=submission_id))
+
+            valid_question_pages = {}
+            for image in answer_images:
+                valid_question_pages.setdefault(image['answer_id'], set())
+
+            # Resolve the actual question ID for each uploaded answer image.
+            for image in answer_images:
+                answer_question = next(
+                    (q['id'] for q in qs if q['answer_id'] == image['answer_id']),
+                    None
+                )
+                if answer_question is not None:
+                    valid_question_pages.setdefault(answer_question, set()).add(
+                        int(image['page_number'])
+                    )
+
+            valid_question_ids = {int(q['id']) for q in qs}
+            script_extension = (
+                script_file.rsplit('.', 1)[-1].lower()
+                if script_file else ''
+            )
+
+            validated_annotations = {}
+            allowed_annotation_types = {
+                'tick', 'cross', 'highlight', 'circle', 'arrow', 'comment'
+            }
+
+            for key, annotation_list in submitted_annotations.items():
+                try:
+                    question_text, page_text = key.split(':', 1)
+                    question_id = int(question_text)
+                    page_number = int(page_text)
+                except (AttributeError, TypeError, ValueError):
+                    flash('Invalid annotation page. No marks were saved.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+
+                if page_number < 1:
+                    flash('Invalid annotation page. No marks were saved.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+
+                if question_id == 0:
+                    valid_script_page = (
+                        script_extension == 'pdf' and page_number <= 1000
+                    ) or (
+                        script_extension in {'png', 'jpg', 'jpeg'} and page_number == 1
+                    )
+                    if not valid_script_page:
+                        flash('Annotation does not match the uploaded script.', 'error')
+                        return redirect(url_for('mark', submission_id=submission_id))
+                elif (
+                    question_id not in valid_question_ids
+                    or page_number not in valid_question_pages.get(question_id, set())
+                ):
+                    flash('Annotation does not match an uploaded answer image.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+
+                if not isinstance(annotation_list, list) or len(annotation_list) > 500:
+                    flash('Invalid annotations on a page. No marks were saved.', 'error')
+                    return redirect(url_for('mark', submission_id=submission_id))
+
+                for annotation in annotation_list:
+                    if not isinstance(annotation, dict):
+                        flash('Invalid annotation. No marks were saved.', 'error')
+                        return redirect(url_for('mark', submission_id=submission_id))
+
+                    if annotation.get('type') not in allowed_annotation_types:
+                        flash('Unsupported annotation type. No marks were saved.', 'error')
+                        return redirect(url_for('mark', submission_id=submission_id))
+
+                    for coordinate in ('x', 'y', 'x2', 'y2'):
+                        value = annotation.get(coordinate)
+                        if (
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not 0 <= value <= 1
+                        ):
+                            flash('Invalid annotation coordinates. No marks were saved.', 'error')
+                            return redirect(url_for('mark', submission_id=submission_id))
+
+                    if annotation['type'] == 'comment':
+                        comment_text = annotation.get('text')
+                        if not isinstance(comment_text, str) or not comment_text.strip() or len(comment_text) > 500:
+                            flash('Invalid annotation comment. No marks were saved.', 'error')
+                            return redirect(url_for('mark', submission_id=submission_id))
+
+                validated_annotations[f'{question_id}:{page_number}'] = annotation_list
+
             uploaded_guide = request.files.get('marking_guide')
 
             if uploaded_guide and uploaded_guide.filename:
@@ -1634,7 +2518,7 @@ def create_app(test_config=None):
                     flash('The marking guide must be a PDF file. Marks were not changed.', 'error')
                     return render_template(
                         'mark.html', submission=sub, questions=qs, guide=guide,
-                        script_file=script_file, script_url=script_url
+                        script_file=script_file, script_url=script_url, initial_annotations=initial_annotations
                     )
 
                 signature = uploaded_guide.read(5)
@@ -1644,7 +2528,7 @@ def create_app(test_config=None):
                     flash('The uploaded file is not a valid PDF. Marks were not changed.', 'error')
                     return render_template(
                         'mark.html', submission=sub, questions=qs, guide=guide,
-                        script_file=script_file, script_url=script_url
+                        script_file=script_file, script_url=script_url, initial_annotations=initial_annotations
                     )
 
                 stored_name = secrets.token_hex(8) + '_' + original_name
@@ -1655,8 +2539,8 @@ def create_app(test_config=None):
                 db.execute(
                     """
                     INSERT INTO test_marking_guides
-                    (test_id, filename, original_name, uploaded_by, uploaded_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    (test_id, filename, original_name, uploaded_by, uploaded_at, organisation_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(test_id)
                     DO UPDATE SET
                         filename=excluded.filename,
@@ -1669,68 +2553,95 @@ def create_app(test_config=None):
                         stored_name,
                         original_name,
                         current_user()['id'],
-                        now()
+                        now(),
+                        current_user()['organisation_id']
                     )
                 )
-            else:
-                db = get_db()
-
             for q in qs:
+                awarded = validated_marks[q['id']]
                 db.execute(
                     """
                     INSERT INTO marks
                     (submission_id, question_id, marks_awarded,
-                     teacher_comment, marked_by, released_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                     teacher_comment, marked_by, released_at, organisation_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(submission_id, question_id)
                     DO UPDATE SET
-                        marks_awarded = excluded.marks_awarded,
-                        teacher_comment = excluded.teacher_comment,
-                        marked_by = excluded.marked_by,
-                        released_at = excluded.released_at
+                        marks_awarded=excluded.marks_awarded,
+                        teacher_comment=excluded.teacher_comment,
+                        marked_by=excluded.marked_by,
+                        released_at=excluded.released_at,
+                        organisation_id=excluded.organisation_id
                     """,
                     (
-                        submission_id,
-                        q['id'],
-                        float(request.form.get(f"mark_{q['id']}", 0)),
+                        submission_id, q['id'], awarded,
                         request.form.get(f"comment_{q['id']}", ''),
-                        current_user()['id'],
-                        now()
+                        current_user()['id'], released_at, organisation_id
                     )
                 )
 
-            # Keep the legacy test-wide flag for compatibility.
-            db.execute(
-                'UPDATE tests SET results_released=1 WHERE id=?',
-                (sub['test_id'],)
-            )
+            # Save validated digital annotations separately from original work.
+            for annotation_key, annotation_items in validated_annotations.items():
+                question_text, page_text = annotation_key.split(':', 1)
 
-            # Release results for this submission only.
-            db.execute(
-                '''
-                INSERT INTO submission_releases
-                    (submission_id, released_by, released_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(submission_id) DO UPDATE SET
-                    released_by=excluded.released_by,
-                    released_at=excluded.released_at
-                ''',
-                (submission_id, current_user()['id'], now())
-            )
+                db.execute(
+                    """
+                    INSERT INTO answer_annotations
+                        (submission_id, question_id, page_number,
+                         annotations_json, updated_by, updated_at, organisation_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(submission_id, question_id, page_number)
+                    DO UPDATE SET
+                        annotations_json=excluded.annotations_json,
+                        updated_by=excluded.updated_by,
+                        updated_at=excluded.updated_at,
+                        organisation_id=excluded.organisation_id
+                    """,
+                    (
+                        submission_id,
+                        int(question_text),
+                        int(page_text),
+                        json.dumps(annotation_items, separators=(',', ':')),
+                        current_user()['id'],
+                        now(),
+                        organisation_id
+                    )
+                )
+
+            if action == 'release':
+                db.execute(
+                    """
+                    INSERT INTO submission_releases
+                        (submission_id, released_by, released_at, organisation_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(submission_id) DO UPDATE SET
+                        released_by=excluded.released_by,
+                        released_at=excluded.released_at,
+                        organisation_id=excluded.organisation_id
+                    """,
+                    (submission_id, current_user()['id'], now(), organisation_id)
+                )
+                event = 'marks_released'
+                message = 'Marks saved and this student’s results released.'
+            else:
+                db.execute(
+                    """
+                    DELETE FROM submission_releases
+                    WHERE submission_id=? AND organisation_id=?
+                    """,
+                    (submission_id, organisation_id)
+                )
+                event = 'marks_saved'
+                message = 'Marks saved without releasing this student’s results.'
 
             db.commit()
-            audit(
-                current_user()['id'],
-                'marks_released',
-                'submission',
-                str(submission_id)
-            )
-            flash('Marks saved and released.', 'success')
+            audit(current_user()['id'], event, 'submission', str(submission_id))
+            flash(message, 'success')
             return redirect(url_for('marking'))
 
         return render_template(
             'mark.html', submission=sub, questions=qs, guide=guide,
-            script_file=script_file, script_url=script_url
+            script_file=script_file, script_url=script_url, initial_annotations=initial_annotations
         )
     @app.route('/videos',methods=['GET','POST'])
     @role_required('admin','teacher','student')
@@ -1807,6 +2718,7 @@ def create_app(test_config=None):
     def save_staff_photo(upload):
         if not upload or not upload.filename:
             return None, None
+
 
         original = secure_filename(upload.filename)
         if '.' not in original:
@@ -2029,6 +2941,287 @@ def create_app(test_config=None):
         return redirect(url_for('manage_staff'))
 
 
+    @app.get('/released-results/<int:submission_id>')
+    @student_required
+    def student_released_result(submission_id):
+        user = current_user()
+        organisation_id = user['organisation_id']
+
+        sub = row(
+            """
+            SELECT s.*, t.title AS test_title, t.max_marks,
+                   u.full_name AS student, su.name AS subject_name,
+                   sr.released_at
+            FROM submissions s
+            JOIN tests t
+              ON t.id = s.test_id AND t.organisation_id = s.organisation_id
+            JOIN users u
+              ON u.id = s.student_id AND u.organisation_id = s.organisation_id
+            JOIN subjects su
+              ON su.id = t.subject_id AND su.organisation_id = t.organisation_id
+            JOIN submission_releases sr
+              ON sr.submission_id = s.id
+             AND sr.organisation_id = s.organisation_id
+            WHERE s.id = ? AND s.student_id = ?
+              AND s.organisation_id = ? AND s.status = 'Submitted'
+            """,
+            (submission_id, user['id'], organisation_id)
+        )
+
+        if not sub:
+            abort(403)
+
+        qs = rows(
+            """
+            SELECT q.*, a.id AS answer_id, a.answer_text,
+                   m.marks_awarded, m.teacher_comment
+            FROM questions q
+            LEFT JOIN answers a
+              ON a.question_id = q.id
+             AND a.submission_id = ?
+             AND a.organisation_id = q.organisation_id
+            LEFT JOIN marks m
+              ON m.question_id = q.id
+             AND m.submission_id = ?
+             AND m.organisation_id = q.organisation_id
+            WHERE q.test_id = ? AND q.organisation_id = ?
+            ORDER BY q.question_number
+            """,
+            (submission_id, submission_id, sub['test_id'], organisation_id)
+        )
+
+        if not qs or any(q['marks_awarded'] is None for q in qs):
+            abort(403)
+
+        answer_images = rows(
+            """
+            SELECT i.id, i.answer_id, i.original_filename, i.page_number
+            FROM answer_drawings i
+            JOIN answers a
+              ON a.id = i.answer_id AND a.organisation_id = i.organisation_id
+            WHERE a.submission_id = ? AND i.organisation_id = ?
+            ORDER BY i.answer_id, i.page_number, i.id
+            """,
+            (submission_id, organisation_id)
+        )
+
+        images_by_answer = {}
+        for image in answer_images:
+            images_by_answer.setdefault(image['answer_id'], []).append(image)
+
+        for question in qs:
+            question['uploaded_images'] = images_by_answer.get(
+                question['answer_id'], []
+            )
+
+        script_row = row(
+            """
+            SELECT uploaded_file FROM answers
+            WHERE submission_id = ? AND organisation_id = ?
+              AND uploaded_file IS NOT NULL
+            LIMIT 1
+            """,
+            (submission_id, organisation_id)
+        )
+        script_file = script_row['uploaded_file'] if script_row else None
+        script_url = (
+            url_for('view_released_result_script', submission_id=submission_id)
+            if script_file else None
+        )
+
+        guide = row(
+            """
+            SELECT * FROM test_marking_guides
+            WHERE test_id = ? AND organisation_id = ?
+            """,
+            (sub['test_id'], organisation_id)
+        )
+
+        saved_annotations = rows(
+            """
+            SELECT question_id, page_number, annotations_json
+            FROM answer_annotations
+            WHERE submission_id = ? AND organisation_id = ?
+            ORDER BY question_id, page_number
+            """,
+            (submission_id, organisation_id)
+        )
+
+        initial_annotations = {}
+        for annotation in saved_annotations:
+            try:
+                items = json.loads(annotation['annotations_json'] or '[]')
+            except (TypeError, ValueError):
+                items = []
+
+            if not isinstance(items, list):
+                items = []
+
+            initial_annotations[
+                f"{annotation['question_id']}:{annotation['page_number']}"
+            ] = items
+
+        total_awarded = sum(float(q['marks_awarded'] or 0) for q in qs)
+        total_possible = sum(float(q['marks'] or 0) for q in qs)
+
+        return render_template(
+            'student_released_result.html',
+            submission=sub,
+            questions=qs,
+            guide=guide,
+            script_file=script_file,
+            script_url=script_url,
+            initial_annotations=initial_annotations,
+            total_awarded=total_awarded,
+            total_possible=total_possible
+        )
+
+    @app.get('/released-results/<int:submission_id>/image/<int:image_id>')
+    @student_required
+    def view_released_result_image(submission_id, image_id):
+        user = current_user()
+
+        image = row(
+            """
+            SELECT i.storage_key
+            FROM answer_drawings i
+            JOIN answers a
+              ON a.id = i.answer_id
+             AND a.organisation_id = i.organisation_id
+            JOIN submissions s
+              ON s.id = a.submission_id
+             AND s.organisation_id = a.organisation_id
+            JOIN submission_releases sr
+              ON sr.submission_id = s.id
+             AND sr.organisation_id = s.organisation_id
+            WHERE i.id = ? AND s.id = ?
+              AND s.student_id = ? AND s.organisation_id = ?
+              AND s.status = 'Submitted'
+            """,
+            (
+                image_id,
+                submission_id,
+                user['id'],
+                user['organisation_id']
+            )
+        )
+
+        if not image:
+            abort(403)
+
+        return redirect(assessment_image_url(image['storage_key']))
+
+    @app.get('/released-results/<int:submission_id>/script')
+    @student_required
+    def view_released_result_script(submission_id):
+        user = current_user()
+        organisation_id = user['organisation_id']
+
+        released = row(
+            """
+            SELECT s.id
+            FROM submissions s
+            JOIN submission_releases sr
+              ON sr.submission_id = s.id
+             AND sr.organisation_id = s.organisation_id
+            WHERE s.id = ? AND s.student_id = ?
+              AND s.organisation_id = ? AND s.status = 'Submitted'
+            """,
+            (submission_id, user['id'], organisation_id)
+        )
+        if not released:
+            abort(403)
+
+        script = row(
+            """
+            SELECT uploaded_file FROM answers
+            WHERE submission_id = ? AND organisation_id = ?
+              AND uploaded_file IS NOT NULL
+            LIMIT 1
+            """,
+            (submission_id, organisation_id)
+        )
+        if not script or not script['uploaded_file']:
+            abort(404)
+
+        stored_name = script['uploaded_file']
+        if Path(stored_name).name != stored_name:
+            abort(404)
+
+        mime_types = {
+            '.pdf': 'application/pdf',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg'
+        }
+        extension = Path(stored_name).suffix.lower()
+        if extension not in mime_types:
+            abort(404)
+
+        upload_root = Path(app.config['UPLOAD_DIR']).resolve()
+        try:
+            file_path = (upload_root / stored_name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            abort(404)
+
+        if file_path.parent != upload_root or not file_path.is_file():
+            abort(404)
+
+        return send_file(
+            str(file_path),
+            mimetype=mime_types[extension],
+            as_attachment=False,
+            conditional=True
+        )
+
+    @app.get('/released-results/<int:submission_id>/guide')
+    @student_required
+    def view_released_result_guide(submission_id):
+        user = current_user()
+        organisation_id = user['organisation_id']
+
+        guide = row(
+            """
+            SELECT g.filename
+            FROM test_marking_guides g
+            JOIN tests t
+              ON t.id = g.test_id
+             AND t.organisation_id = g.organisation_id
+            JOIN submissions s
+              ON s.test_id = t.id
+             AND s.organisation_id = t.organisation_id
+            JOIN submission_releases sr
+              ON sr.submission_id = s.id
+             AND sr.organisation_id = s.organisation_id
+            WHERE s.id = ? AND s.student_id = ?
+              AND s.organisation_id = ? AND s.status = 'Submitted'
+            """,
+            (submission_id, user['id'], organisation_id)
+        )
+
+        if not guide or not guide['filename']:
+            abort(404)
+
+        stored_name = guide['filename']
+        if Path(stored_name).name != stored_name:
+            abort(404)
+
+        upload_root = Path(app.config['UPLOAD_DIR']).resolve()
+        try:
+            file_path = (upload_root / stored_name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            abort(404)
+
+        if file_path.parent != upload_root or not file_path.is_file():
+            abort(404)
+
+        return send_file(
+            str(file_path),
+            mimetype='application/pdf',
+            as_attachment=False,
+            conditional=True
+        )
+
     @app.get('/test-submission/<int:submission_id>/download')
     @role_required('admin', 'teacher', 'student')
     def download_marked_test(submission_id):
@@ -2040,10 +3233,12 @@ def create_app(test_config=None):
                    t.results_released, u.full_name AS student
             FROM submissions s
             JOIN tests t ON t.id = s.test_id
+                AND t.organisation_id = s.organisation_id
             JOIN users u ON u.id = s.student_id
-            WHERE s.id = ?
+                AND u.organisation_id = s.organisation_id
+            WHERE s.id = ? AND s.organisation_id = ?
             """,
-            (submission_id,)
+            (submission_id, user['organisation_id'])
         )
 
         if not sub:
@@ -2058,8 +3253,8 @@ def create_app(test_config=None):
                 abort(403)
 
             release_record = row(
-                'SELECT submission_id FROM submission_releases WHERE submission_id=?',
-                (submission_id,)
+                'SELECT submission_id FROM submission_releases WHERE submission_id=? AND organisation_id=?',
+                (submission_id, user['organisation_id'])
             )
             if not release_record:
                 abort(403)
@@ -2067,27 +3262,31 @@ def create_app(test_config=None):
         # Confirm that every question has a saved mark.
         qs = rows(
             """
-            SELECT q.question_number, q.question_text, q.marks,
-                   a.answer_text, m.marks_awarded, m.teacher_comment
+            SELECT q.id AS question_id,
+                   q.question_number, q.question_text, q.marks,
+                   a.id AS answer_id, a.answer_text, a.uploaded_file,
+                   m.marks_awarded, m.teacher_comment
             FROM questions q
             LEFT JOIN answers a
                 ON a.question_id = q.id
                AND a.submission_id = ?
+               AND a.organisation_id = q.organisation_id
             LEFT JOIN marks m
                 ON m.question_id = q.id
                AND m.submission_id = ?
-            WHERE q.test_id = ?
+               AND m.organisation_id = q.organisation_id
+            WHERE q.test_id = ? AND q.organisation_id = ?
             ORDER BY q.question_number
             """,
-            (submission_id, submission_id, sub['test_id'])
+            (submission_id, submission_id, sub['test_id'], user['organisation_id'])
         )
 
         if not qs or any(q['marks_awarded'] is None for q in qs):
             abort(403)
 
         guide = row(
-            'SELECT * FROM test_marking_guides WHERE test_id = ?',
-            (sub['test_id'],)
+            'SELECT * FROM test_marking_guides WHERE test_id = ? AND organisation_id = ?',
+            (sub['test_id'], user['organisation_id'])
         )
 
         if not guide or not guide['filename']:
@@ -2107,6 +3306,32 @@ def create_app(test_config=None):
 
         if guide_path.parent != upload_root or not guide_path.is_file():
             abort(404)
+
+        # Retrieve this submission's uploaded answer images.
+        answer_images = rows(
+            """
+            SELECT i.id, i.answer_id, i.storage_key,
+                   i.original_filename, i.page_number
+            FROM answer_drawings i
+            JOIN answers a
+              ON a.id = i.answer_id
+             AND a.organisation_id = i.organisation_id
+            WHERE a.submission_id = ? AND i.organisation_id = ?
+            ORDER BY i.answer_id, i.page_number, i.id
+            """,
+            (submission_id, user['organisation_id'])
+        )
+
+        # Retrieve the teacher's saved annotations for each question/page.
+        saved_annotations = rows(
+            """
+            SELECT question_id, page_number, annotations_json
+            FROM answer_annotations
+            WHERE submission_id = ? AND organisation_id = ?
+            ORDER BY question_id, page_number
+            """,
+            (submission_id, user['organisation_id'])
+        )
 
         # Build a printable report. Escape all user-provided content.
         esc = lambda value: html.escape(
@@ -2168,6 +3393,110 @@ button {{padding:10px 18px;cursor:pointer}}
         ) as archive:
             archive.writestr('marked_test_report.html', report)
             archive.write(guide_path, arcname='marking_guide.pdf')
+
+            # Include structured student answers and marking data.
+            answer_export = [
+                {
+                    "question_number": q["question_number"],
+                    "question": q["question_text"],
+                    "answer": q["answer_text"],
+                    "maximum_marks": q["marks"],
+                    "marks_awarded": q["marks_awarded"],
+                    "teacher_comment": q["teacher_comment"],
+                }
+                for q in qs
+            ]
+            archive.writestr(
+                "student_answers_and_marks.json",
+                json.dumps(answer_export, ensure_ascii=False, indent=2)
+            )
+
+            # Include the teacher's saved annotations.
+            annotation_export = []
+            for annotation in saved_annotations:
+                try:
+                    items = json.loads(annotation["annotations_json"] or "[]")
+                except (TypeError, ValueError):
+                    items = []
+
+                if not isinstance(items, list):
+                    items = []
+
+                question = next(
+                    (q for q in qs if q["question_id"] == annotation["question_id"]),
+                    None
+                )
+                annotation_export.append({
+                    "question_number": (
+                        question["question_number"] if question else None
+                    ),
+                    "question_id": annotation["question_id"],
+                    "page_number": annotation["page_number"],
+                    "annotations": items,
+                })
+
+            archive.writestr(
+                "teacher_annotations.json",
+                json.dumps(annotation_export, ensure_ascii=False, indent=2)
+            )
+
+            # Include original uploaded answer images from private Cloudinary storage.
+            questions_by_answer = {
+                q["answer_id"]: q for q in qs if q["answer_id"] is not None
+            }
+
+            for image in answer_images:
+                question = questions_by_answer.get(image["answer_id"])
+                if question is None:
+                    continue
+
+                filename = secure_filename(image["original_filename"] or "")
+                extension = Path(filename).suffix.lower()
+                if extension not in {".png", ".jpg", ".jpeg"}:
+                    abort(404)
+
+                signed_url = assessment_image_url(image["storage_key"])
+
+                try:
+                    with urllib.request.urlopen(signed_url, timeout=30) as response:
+                        image_content = response.read(25 * 1024 * 1024 + 1)
+                except Exception:
+                    abort(502)
+
+                if len(image_content) > 25 * 1024 * 1024:
+                    abort(413)
+
+                archive_path = (
+                    f"answer_images/question_{question['question_number']}/"
+                    f"page_{image['page_number']}_{image['id']}_{filename}"
+                )
+                archive.writestr(archive_path, image_content)
+
+            # Include each original handwritten script without altering it.
+            for q in qs:
+                script_name = q['uploaded_file']
+                if not script_name:
+                    continue
+
+                if Path(script_name).name != script_name:
+                    abort(404)
+
+                extension = Path(script_name).suffix.lower()
+                if extension not in {'.pdf', '.png', '.jpg', '.jpeg'}:
+                    abort(404)
+
+                try:
+                    script_path = (upload_root / script_name).resolve(strict=True)
+                except (OSError, RuntimeError):
+                    abort(404)
+
+                if script_path.parent != upload_root or not script_path.is_file():
+                    abort(404)
+
+                archive.write(
+                    script_path,
+                    arcname=f"student_script/{script_name}"
+                )
 
         zip_buffer.seek(0)
 
@@ -2264,11 +3593,101 @@ button {{padding:10px 18px;cursor:pointer}}
 
     @app.get('/audit')
     @admin_required
-    def audit_page(): return render_template('audit.html',logs=rows('SELECT a.*,u.full_name actor FROM audit_logs a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.id DESC LIMIT 100'))
+    def audit_page():
+        organisation_id = current_user()['organisation_id']
+        logs = rows(
+            """
+            SELECT a.*, u.full_name actor
+            FROM audit_logs a
+            LEFT JOIN users u
+                ON u.id = a.actor_id
+                AND u.organisation_id = a.organisation_id
+            WHERE a.organisation_id = ?
+            ORDER BY a.id DESC
+            LIMIT 100
+            """,
+            (organisation_id,)
+        )
+        return render_template('audit.html', logs=logs)
+
     @app.get('/export/students.csv')
     @admin_required
     def export_students():
-        out=io.StringIO(); w=csv.writer(out); w.writerow(['name','email','class','level','payment','active']);
-        for s in rows("SELECT u.full_name,u.email,c.name class_name,c.level,p.status,u.is_active FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id LEFT JOIN classes c ON c.id=sp.class_id LEFT JOIN payments p ON p.student_id=u.id WHERE u.role='student'"): w.writerow([s['full_name'],s['email'],s['class_name'],s['level'],s['status'],s['is_active']])
-        return app.response_class(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename=students.csv'})
+        organisation_id = current_user()['organisation_id']
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(['name', 'email', 'class', 'level', 'payment', 'active'])
+
+        students = rows(
+            """
+            SELECT u.full_name, u.email, c.name class_name, c.level,
+                   p.status, u.is_active
+            FROM users u
+            LEFT JOIN student_profiles sp
+                ON sp.user_id = u.id
+                AND sp.organisation_id = u.organisation_id
+            LEFT JOIN classes c
+                ON c.id = sp.class_id
+                AND c.organisation_id = u.organisation_id
+            LEFT JOIN payments p
+                ON p.student_id = u.id
+                AND p.organisation_id = u.organisation_id
+            WHERE u.role = 'student'
+              AND u.organisation_id = ?
+            """,
+            (organisation_id,)
+        )
+
+        for student in students:
+            writer.writerow([
+                student['full_name'],
+                student['email'],
+                student['class_name'],
+                student['level'],
+                student['status'],
+                student['is_active']
+            ])
+
+        return app.response_class(
+            out.getvalue(),
+            mimetype='text/csv',
+            headers={'Content-Disposition': 'attachment; filename=students.csv'}
+        )
+    @app.cli.command("create-platform-admin")
+    def create_platform_admin():
+        """Create a Platform Super Admin securely."""
+        import click
+
+        name = click.prompt("Platform administrator full name").strip()
+        email = click.prompt("Platform administrator email").strip().lower()
+        password = click.prompt(
+            "Password (minimum 14 characters)",
+            hide_input=True,
+            confirmation_prompt=True
+        )
+
+        if not name or not email or "@" not in email:
+            raise click.ClickException("A valid name and email address are required.")
+        if len(password) < 14:
+            raise click.ClickException("Password must contain at least 14 characters.")
+
+        existing = row(
+            "SELECT id FROM platform_admins WHERE lower(email) = lower(?)",
+            (email,)
+        )
+        if existing:
+            raise click.ClickException("A platform administrator with that email already exists.")
+
+        db = get_db()
+        db.execute(
+            """
+            INSERT INTO platform_admins
+                (full_name, email, password_hash, is_active, must_change_password, created_at)
+            VALUES (?, ?, ?, 1, 0, CURRENT_TIMESTAMP)
+            """,
+            (name, email, generate_password_hash(password))
+        )
+        db.commit()
+        click.echo(f"Platform administrator created: {email}")
+
     return app

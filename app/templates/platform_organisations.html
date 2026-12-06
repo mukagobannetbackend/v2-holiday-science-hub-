@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Organisation Management | Holiday Science Hub</title>
+    <style>
+        body{margin:0;padding:30px;background:#101827;color:#e5e7eb;font-family:Arial,sans-serif}
+        .container{max-width:1200px;margin:auto}
+        a{color:#60a5fa;text-decoration:none}
+        .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:15px}
+        .panel{margin-top:24px;padding:22px;background:#1e293b;border:1px solid #334155;border-radius:12px;overflow-x:auto}
+        table{width:100%;border-collapse:collapse;min-width:850px}
+        th,td{padding:13px;text-align:left;border-bottom:1px solid #334155;font-size:14px}
+        th{color:#94a3b8}
+        .status{font-weight:bold;text-transform:capitalize}
+        .actions{display:flex;gap:7px;flex-wrap:wrap}
+        button{border:0;border-radius:6px;padding:8px 11px;color:white;cursor:pointer}
+        .approve{background:#15803d}.reject{background:#b91c1c}
+        .suspend{background:#b45309}.reactivate{background:#0369a1}
+        .flash{padding:12px;margin-top:15px;border-radius:7px;background:#334155}
+        .empty{padding:25px;text-align:center;color:#94a3b8}
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="top">
+        <div>
+            <h1>Organisation Management</h1>
+            <p>Review registrations and manage organisation access.</p>
+        </div>
+        <a href="{{ url_for('platform_dashboard') }}">← Back to dashboard</a>
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="flash">{{ message }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    <div class="panel">
+        {% if organisations %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Organisation</th>
+                    <th>Code</th>
+                    <th>Contact</th>
+                    <th>Email</th>
+                    <th>Phone</th>
+                    <th>Status</th>
+                    <th>Registered</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for org in organisations %}
+                <tr>
+                    <td>{{ org['name'] }}</td>
+                    <td>{{ org['code'] }}</td>
+                    <td>{{ org['contact_name'] or '—' }}</td>
+                    <td>{{ org['contact_email'] or '—' }}</td>
+                    <td>{{ org['contact_phone'] or '—' }}</td>
+                    <td class="status">{{ org['status'] }}</td>
+                    <td>{{ org['created_at'] }}</td>
+                    <td>
+                        <div class="actions">
+                        {% if org['status'] == 'pending' %}
+                            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org['id'], action='approve') }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="approve" type="submit">Approve</button>
+                            </form>
+                            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org['id'], action='reject') }}" onsubmit="return confirm('Reject this organisation?')">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="reject" type="submit">Reject</button>
+                            </form>
+                        {% elif org['status'] == 'active' %}
+                            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org['id'], action='suspend') }}" onsubmit="return confirm('Suspend this organisation?')">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="suspend" type="submit">Suspend</button>
+                            </form>
+                        {% elif org['status'] == 'suspended' %}
+                            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org['id'], action='reactivate') }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="reactivate" type="submit">Reactivate</button>
+                            </form>
+                        {% else %}
+                            —
+                        {% endif %}
+                        </div>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+            <div class="empty">No organisations have registered yet.</div>
+        {% endif %}
+    </div>
+</div>
+</body>
+</html>

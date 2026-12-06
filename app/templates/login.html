@@ -9,6 +9,16 @@
         <p>Sign in with the credentials issued by your school.</p>
 
         <form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label>
+                Organisation Code
+                <input name="organisation_code" type="text" required
+                       placeholder="e.g. HOLIDAYSCIENCE"
+                       autocomplete="organization"
+                       style="text-transform:uppercase;">
+            </label>
+
             <label>
                 Email
                 <input name="email" type="email" required
@@ -38,6 +48,8 @@
 
             <button type="submit" class="btn primary wide">Sign in</button>
         </form>
+
+        <p style="margin-top:18px;">New organisation? <a href="{{ url_for('register_organisation') }}">Register here</a></p>
     </div>
 </div>
 

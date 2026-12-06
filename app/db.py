@@ -102,16 +102,23 @@ def row(sql, args=()):
 
 def audit(actor, action, target_type, target_id="", details=""):
     db = get_db()
+    owner = db.execute(
+        "SELECT organisation_id FROM users WHERE id = ?",
+        (actor,),
+    ).fetchone()
+
+    if owner is None or owner["organisation_id"] is None:
+        raise ValueError(
+            "Cannot create an audit record without a valid organisation owner."
+        )
+
     db.execute(
-        """
-        INSERT INTO audit_logs
-        (actor_id, action, target_type, target_id, details, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (actor, action, target_type, target_id, details, now()),
+        "INSERT INTO audit_logs "
+        "(actor_id, action, target_type, target_id, details, created_at, organisation_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (actor, action, target_type, target_id, details, now(), owner["organisation_id"]),
     )
     db.commit()
-
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
@@ -379,6 +386,10 @@ def init_db():
             "INTEGER PRIMARY KEY AUTOINCREMENT",
             "SERIAL PRIMARY KEY",
         )
+        schema = schema.replace(
+            "CREATE TABLE IF NOT EXISTS classes(\n    id INTEGER PRIMARY KEY,",
+            "CREATE TABLE IF NOT EXISTS classes(\n    id SERIAL PRIMARY KEY,",
+        )
 
         for statement in schema.split(";"):
             if statement.strip():
@@ -396,37 +407,110 @@ def init_db():
     apply_migrations(db, MIGRATIONS)
 
     seed_reference_data(db)
+    seed_subscription_plans(db)
 
     seed_enabled = current_app.config.get("SEED_DEMO_DATA", False)
 
     if seed_enabled:
+        organisation = db.execute(
+            "SELECT id FROM organisations WHERE code=?",
+            ("HOLIDAYSCIENCE",),
+        ).fetchone()
+
+        if not organisation:
+            raise RuntimeError(
+                "The HOLIDAYSCIENCE organisation must exist before demo seeding."
+            )
+
         count = db.execute(
-            "SELECT COUNT(*) AS user_count FROM users"
+            """
+            SELECT COUNT(*) AS user_count
+            FROM users
+            WHERE organisation_id=?
+            """,
+            (organisation["id"],),
         ).fetchone()["user_count"]
 
         if count == 0:
             seed_demo(db)
 
 
-def seed_reference_data(db):
-    classes = [
-        (1, "O-Level", "S1"),
-        (2, "O-Level", "S2"),
-        (3, "O-Level", "S3"),
-        (4, "O-Level", "S4"),
-        (5, "A-Level", "S5"),
-        (6, "A-Level", "S6"),
+
+def seed_subscription_plans(db):
+    """Create the initial platform-wide plans without overwriting admin changes."""
+    plans = [
+        ("Starter (Quarterly)", "Starter subscription billed every three months.",
+         125000, "quarterly"),
+        ("Starter (Annual)", "Starter subscription billed annually.",
+         500000, "annual"),
+        ("Professional (Quarterly)", "Professional subscription billed every three months.",
+         250000, "quarterly"),
+        ("Professional (Annual)", "Professional subscription billed annually.",
+         1000000, "annual"),
+        ("Premium (Quarterly)", "Premium subscription billed every three months.",
+         500000, "quarterly"),
+        ("Premium (Annual)", "Premium subscription billed annually.",
+         2000000, "annual"),
     ]
 
-    for class_id, level, name in classes:
+    created_at = now()
+
+    for name, description, amount, billing_interval in plans:
+        db.execute(
+            """
+            INSERT INTO subscription_plans (
+                name, description, amount, currency, billing_interval,
+                max_students, max_staff, storage_limit_mb, is_active,
+                created_at
+            )
+            VALUES (?, ?, ?, 'UGX', ?, NULL, NULL, NULL, 1, ?)
+            ON CONFLICT(name) DO NOTHING
+            """,
+            (name, description, amount, billing_interval, created_at),
+        )
+
+    db.commit()
+
+
+def seed_reference_data(db):
+    organisation = db.execute(
+        "SELECT id FROM organisations WHERE code=?",
+        ("HOLIDAYSCIENCE",)
+    ).fetchone()
+
+    if not organisation:
+        raise RuntimeError(
+            "The HOLIDAYSCIENCE organisation must exist before reference data is seeded."
+        )
+
+    organisation_id = organisation["id"]
+
+    classes = [
+        ("O-Level", "S1"),
+        ("O-Level", "S2"),
+        ("O-Level", "S3"),
+        ("O-Level", "S4"),
+        ("A-Level", "S5"),
+        ("A-Level", "S6"),
+    ]
+
+    for level, name in classes:
         existing = db.execute(
-            "SELECT id FROM classes WHERE name=?", (name,)
+            """
+            SELECT id FROM classes
+            WHERE name=? AND organisation_id=?
+            """,
+            (name, organisation_id)
         ).fetchone()
 
         if not existing:
             db.execute(
-                "INSERT INTO classes(id, level, name) VALUES(?,?,?)",
-                (class_id, level, name),
+                """
+                INSERT INTO classes
+                    (level, name, organisation_id)
+                VALUES (?, ?, ?)
+                """,
+                (level, name, organisation_id)
             )
 
     for name in [
@@ -437,17 +521,39 @@ def seed_reference_data(db):
         "Agriculture",
     ]:
         existing = db.execute(
-            "SELECT id FROM subjects WHERE name=?", (name,)
+            """
+            SELECT id FROM subjects
+            WHERE name=? AND organisation_id=?
+            """,
+            (name, organisation_id)
         ).fetchone()
 
         if not existing:
-            db.execute("INSERT INTO subjects(name) VALUES(?)", (name,))
+            db.execute(
+                """
+                INSERT INTO subjects(name, organisation_id)
+                VALUES (?, ?)
+                """,
+                (name, organisation_id)
+            )
 
     db.commit()
 
 
 def seed_demo(db):
     t = now()
+
+    organisation = db.execute(
+        "SELECT id FROM organisations WHERE code=?",
+        ("HOLIDAYSCIENCE",)
+    ).fetchone()
+
+    if not organisation:
+        raise RuntimeError(
+            "The HOLIDAYSCIENCE organisation must exist before demo accounts are seeded."
+        )
+
+    organisation_id = organisation["id"]
 
     accounts = [
         ("Hub Administrator", "admin@holidayhub.local",
@@ -465,8 +571,8 @@ def seed_demo(db):
             """
             INSERT INTO users
             (full_name, email, password_hash, role,
-             must_change_password, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+             must_change_password, created_at, organisation_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 name,
@@ -475,84 +581,116 @@ def seed_demo(db):
                 role,
                 must,
                 t,
+                organisation_id,
             ),
         )
 
     admin = db.execute(
-        "SELECT id FROM users WHERE email=?",
-        ("admin@holidayhub.local",),
+        """
+        SELECT id FROM users
+        WHERE email=? AND organisation_id=?
+        """,
+        ("admin@holidayhub.local", organisation_id),
     ).fetchone()["id"]
 
     teacher = db.execute(
-        "SELECT id FROM users WHERE email=?",
-        ("teacher@holidayhub.local",),
+        """
+        SELECT id FROM users
+        WHERE email=? AND organisation_id=?
+        """,
+        ("teacher@holidayhub.local", organisation_id),
     ).fetchone()["id"]
 
     student = db.execute(
-        "SELECT id FROM users WHERE email=?",
-        ("student@holidayhub.local",),
+        """
+        SELECT id FROM users
+        WHERE email=? AND organisation_id=?
+        """,
+        ("student@holidayhub.local", organisation_id),
     ).fetchone()["id"]
 
     pending = db.execute(
-        "SELECT id FROM users WHERE email=?",
-        ("pending@holidayhub.local",),
+        """
+        SELECT id FROM users
+        WHERE email=? AND organisation_id=?
+        """,
+        ("pending@holidayhub.local", organisation_id),
+    ).fetchone()["id"]
+
+    class_s2 = db.execute(
+        """
+        SELECT id FROM classes
+        WHERE name=? AND organisation_id=?
+        """,
+        ("S2", organisation_id),
+    ).fetchone()["id"]
+
+    class_s4 = db.execute(
+        """
+        SELECT id FROM classes
+        WHERE name=? AND organisation_id=?
+        """,
+        ("S4", organisation_id),
     ).fetchone()["id"]
 
     db.executemany(
         """
         INSERT INTO student_profiles
-        (user_id, class_id, admission_no, guardian_contact)
-        VALUES (?, ?, ?, ?)
+        (user_id, class_id, admission_no, guardian_contact, organisation_id)
+        VALUES (?, ?, ?, ?, ?)
         """,
         [
-            (student, 2, "HCH-2026-001", "+256 700 000 001"),
-            (pending, 4, "HCH-2026-002", "+256 700 000 002"),
+            (student, class_s2, "HCH-2026-001", "+256 700 000 001", organisation_id),
+            (pending, class_s4, "HCH-2026-002", "+256 700 000 002", organisation_id),
         ],
     )
 
     db.executemany(
         """
         INSERT INTO payments
-        (student_id, amount, reference, status, verified_by, verified_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        (student_id, amount, reference, status, verified_by, verified_at,
+         organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (student, 150000, "PAY-APPROVED",
-             "Approved/Paid", admin, t),
+             "Approved/Paid", admin, t, organisation_id),
             (pending, 150000, "PAY-PENDING",
-             "Pending", None, None),
+             "Pending", None, None, organisation_id),
         ],
     )
 
     subject = db.execute(
-        "SELECT id FROM subjects WHERE name=?",
-        ("Biology",),
+        "SELECT id FROM subjects WHERE name=? AND organisation_id=?",
+        ("Biology", organisation_id),
     ).fetchone()["id"]
 
     db.execute(
         """
         INSERT INTO lessons
         (title, class_id, subject_id, teacher_id,
-         starts_at, ends_at, meet_url, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         starts_at, ends_at, meet_url, created_at, organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             "Cell structure live clinic",
-            2,
+            class_s2,
             subject,
             teacher,
             "2026-11-10T15:00",
             "2026-11-10T16:00",
             "https://meet.google.com/demo-cell",
             t,
+            organisation_id,
         ),
     )
 
     db.execute(
         """
         INSERT INTO announcements
-        (title, body, target_level, publish_at, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        (title, body, target_level, publish_at, created_by, created_at,
+         organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             "Welcome to Holiday Coaching",
@@ -561,6 +699,7 @@ def seed_demo(db):
             t,
             admin,
             t,
+            organisation_id,
         ),
     )
 
@@ -568,18 +707,19 @@ def seed_demo(db):
         """
         INSERT INTO videos
         (title, description, youtube_url, class_id,
-         subject_id, topic, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         subject_id, topic, created_by, created_at, organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             "Introduction to cells",
             "A guided Biology starter lesson.",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            2,
+            class_s2,
             subject,
             "Cells",
             teacher,
             t,
+            organisation_id,
         ),
     )
 
@@ -587,14 +727,15 @@ def seed_demo(db):
         """
         INSERT INTO tests
         (title, instructions, class_id, subject_id, topic,
-         opens_at, closes_at, max_marks, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         opens_at, closes_at, max_marks, created_by, created_at,
+         organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING id
         """,
         (
             "Biology: Cell structure",
             "Answer all questions in your own words. Save a draft before submitting.",
-            2,
+            class_s2,
             subject,
             "Cells",
             "2026-11-01T00:00",
@@ -602,29 +743,33 @@ def seed_demo(db):
             20,
             teacher,
             t,
+            organisation_id,
         ),
     ).fetchone()["id"]
 
     db.executemany(
         """
         INSERT INTO questions
-        (test_id, question_number, question_text, marks, answer_type)
-        VALUES (?, ?, ?, ?, ?)
+        (test_id, question_number, question_text, marks, answer_type,
+         organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
         [
-            (test_id, 1, "Explain two functions of the cell membrane.", 8, "long"),
-            (test_id, 2, "Define osmosis in one clear paragraph.", 6, "short"),
-            (test_id, 3, "Describe one difference between plant and animal cells.", 6, "long"),
+            (test_id, 1, "Explain two functions of the cell membrane.", 8, "long", organisation_id),
+            (test_id, 2, "Define osmosis in one clear paragraph.", 6, "short", organisation_id),
+            (test_id, 3, "Describe one difference between plant and animal cells.", 6, "long", organisation_id),
         ],
     )
 
     db.execute(
         """
         INSERT INTO audit_logs
-        (actor_id, action, target_type, target_id, details, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        (actor_id, action, target_type, target_id, details, created_at,
+         organisation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (admin, "seed", "system", "DEMO", "seeded demo dataset", t),
+        (admin, "seed", "system", "DEMO", "seeded demo dataset", t,
+         organisation_id),
     )
 
     db.commit()

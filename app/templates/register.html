@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block title %}Register your organisation - Holiday Science Hub{% endblock %}
+
+{% block content %}
+<div class="auth-wrap">
+    <div class="auth-card">
+        <span class="eyebrow">HOLIDAY SCIENCE HUB</span>
+        <h1>Register your organisation.</h1>
+        <p>Create your organisation and its owner account. Your registration will be reviewed before access is activated.</p>
+
+        <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label>
+                Organisation name
+                <input name="organisation_name" type="text" maxlength="150"
+                       required autocomplete="organization"
+                       value="{{ request.form.get('organisation_name', '') }}">
+            </label>
+
+            <label>
+                Your full name
+                <input name="contact_name" type="text" maxlength="150"
+                       required autocomplete="name"
+                       value="{{ request.form.get('contact_name', '') }}">
+            </label>
+
+            <label>
+                Email address
+                <input name="email" type="email" required autocomplete="email"
+                       value="{{ request.form.get('email', '') }}">
+            </label>
+
+            <label>
+                Phone number (optional)
+                <input name="phone" type="tel" autocomplete="tel"
+                       value="{{ request.form.get('phone', '') }}">
+            </label>
+
+            <label>
+                Create password (at least 12 characters)
+                <input name="password" type="password" minlength="12"
+                       required autocomplete="new-password">
+            </label>
+
+            <label>
+                Confirm password
+                <input name="password_confirmation" type="password"
+                       minlength="12" required autocomplete="new-password">
+            </label>
+
+            <button type="submit" class="btn primary wide">Submit registration</button>
+        </form>
+
+        <p style="margin-top:18px;">Already registered? <a href="{{ url_for('login_view') }}">Sign in</a></p>
+    </div>
+</div>
+{% endblock %}

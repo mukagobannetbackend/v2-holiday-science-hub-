@@ -3,15 +3,15 @@ import app as app_module
 from pathlib import Path
 import pytest
 from app import create_app
-from app.db import get_db, now
+from app.db import get_db, now, seed_subscription_plans
 from werkzeug.security import generate_password_hash
-
+import json
 @pytest.fixture()
 def app(tmp_path):
-    return create_app({'TESTING':True,'SECRET_KEY':'test','DATABASE_PATH':str(tmp_path/'hub.db'),'UPLOAD_DIR':str(tmp_path/'uploads'),'SEED_DEMO_DATA':True})
+    return create_app({'TESTING':True,'SECRET_KEY':'test','DATABASE_PATH':str(tmp_path/'hub.db'),'UPLOAD_DIR':str(tmp_path/'uploads'),'SEED_DEMO_DATA':True,'WTF_CSRF_ENABLED':False})
 @pytest.fixture()
 def client(app): return app.test_client()
-def login(client,email,password): return client.post('/login',data={'email':email,'password':password},follow_redirects=True)
+def login(client,email,password): return client.post('/login',data={'organisation_code':'HOLIDAYSCIENCE','email':email,'password':password},follow_redirects=True)
 
 def test_landing_and_student_login(client):
     assert client.get('/').status_code==200
@@ -21,7 +21,7 @@ def test_landing_and_student_login(client):
     assert b'S2' in response.data
 
 def test_pending_student_cannot_login(client):
-    response=client.post('/login',data={'email':'pending@holidayhub.local','password':'Pending@123'},follow_redirects=True)
+    response=client.post('/login',data={'organisation_code':'HOLIDAYSCIENCE','email':'pending@holidayhub.local','password':'Pending@123'},follow_redirects=True)
     assert b'Sign-in failed' in response.data
 
 def test_student_cannot_open_admin_and_class_scope_is_server_enforced(client):
@@ -436,6 +436,153 @@ def test_teacher_marks_and_releases(client):
     assert b'Marks saved' in response.data
 
 
+
+def test_teacher_saves_digital_annotations_without_releasing_results(
+    client, app
+):
+    with app.app_context():
+        db = get_db()
+        questions = db.execute(
+            "SELECT id FROM questions WHERE test_id=1 ORDER BY question_number"
+        ).fetchall()
+        assert questions
+
+        question_ids = [q["id"] for q in questions]
+
+        student = db.execute(
+            "SELECT id, organisation_id FROM users WHERE email=?",
+            ("student@holidayhub.local",)
+        ).fetchone()
+        assert student
+
+    login(client, "student@holidayhub.local", "Student@123")
+
+    submission_data = {"action": "submit"}
+    for question_id in question_ids:
+        submission_data[f"answer_{question_id}"] = "Student answer"
+
+    client.post("/test/1", data=submission_data)
+
+    with app.app_context():
+        db = get_db()
+        submission = db.execute(
+            """
+            SELECT id FROM submissions
+            WHERE test_id=1 AND student_id=?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (student["id"],)
+        ).fetchone()
+        assert submission
+
+        answer = db.execute(
+            """
+            SELECT id FROM answers
+            WHERE submission_id=? AND question_id=?
+            """,
+            (submission["id"], question_ids[0])
+        ).fetchone()
+        assert answer
+
+        db.execute(
+            """
+            INSERT INTO answer_drawings
+            (answer_id, organisation_id, storage_key,
+             original_filename, page_number, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                answer["id"],
+                student["organisation_id"],
+                "cld_assessment_org_1/answer_drawings/annotation-test.png",
+                "annotation-test.png",
+                student["id"],
+                now()
+            )
+        )
+        db.commit()
+        submission_id = submission["id"]
+
+    client.get("/logout")
+    login(client, "teacher@holidayhub.local", "Teacher@123")
+
+    annotation = {
+        "type": "tick",
+        "x": 0.2,
+        "y": 0.3,
+        "x2": 0.4,
+        "y2": 0.5
+    }
+
+    form_data = {
+        "action": "save",
+        "annotations_payload": json.dumps({
+            f"{question_ids[0]}:1": [annotation]
+        })
+    }
+
+    for question_id in question_ids:
+        form_data[f"mark_{question_id}"] = "0"
+
+    response = client.post(
+        f"/mark/{submission_id}",
+        data=form_data,
+        follow_redirects=True
+    )
+
+    assert b"Marks saved without releasing" in response.data
+
+    with app.app_context():
+        db = get_db()
+        saved = db.execute(
+            """
+            SELECT annotations_json, updated_by, organisation_id
+            FROM answer_annotations
+            WHERE submission_id=? AND question_id=? AND page_number=1
+            """,
+            (submission_id, question_ids[0])
+        ).fetchone()
+
+        assert saved
+        assert json.loads(saved["annotations_json"]) == [annotation]
+        assert saved["updated_by"] is not None
+        assert saved["organisation_id"] == student["organisation_id"]
+
+        release = db.execute(
+            "SELECT submission_id FROM submission_releases WHERE submission_id=?",
+            (submission_id,)
+        ).fetchone()
+        assert release is None
+
+    reopened_response = client.get(f"/mark/{submission_id}")
+    assert reopened_response.status_code == 200
+    assert b'"x": 0.2' in reopened_response.data
+
+    invalid_form_data = dict(form_data)
+    invalid_form_data["annotations_payload"] = json.dumps({
+        f"{question_ids[0]}:2": [annotation]
+    })
+
+    invalid_response = client.post(
+        f"/mark/{submission_id}",
+        data=invalid_form_data,
+        follow_redirects=True
+    )
+
+    assert invalid_response.status_code == 200
+    assert b"Annotation does not match an uploaded answer image" in invalid_response.data
+
+    with app.app_context():
+        invalid_saved = get_db().execute(
+            """
+            SELECT id FROM answer_annotations
+            WHERE submission_id=? AND question_id=? AND page_number=2
+            """,
+            (submission_id, question_ids[0])
+        ).fetchone()
+
+        assert invalid_saved is None
+
 def registration_data(**overrides):
     data = {
         'full_name': 'Test Student',
@@ -675,9 +822,31 @@ def test_teacher_dashboard_hides_admin_navigation(client):
     assert b'href="/audit"' not in response.data
 
 
-def test_marked_test_zip_download_permissions_and_contents(client):
+def test_marked_test_zip_download_permissions_and_contents(client, monkeypatch):
     import zipfile
     from datetime import datetime, timezone, timedelta
+
+    class FakeImageResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit=-1):
+            content = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"mock-answer-image"
+            return content[:limit]
+
+    monkeypatch.setattr(
+        app_module.cloudinary.utils,
+        "private_download_url",
+        lambda *args, **kwargs: "https://cloudinary.test/signed-image"
+    )
+    monkeypatch.setattr(
+        app_module.urllib.request,
+        "urlopen",
+        lambda url, timeout=30: FakeImageResponse()
+    )
 
     # Student submits the test normally.
     login(client, 'student@holidayhub.local', 'Student@123')
@@ -706,6 +875,54 @@ def test_marked_test_zip_download_permissions_and_contents(client):
         ).fetchone()
         assert submission is not None
         submission_id = submission['id']
+        student = db.execute(
+            "SELECT id, organisation_id FROM users WHERE email=?",
+            ("student@holidayhub.local",)
+        ).fetchone()
+        teacher = db.execute(
+            "SELECT id FROM users WHERE email=?",
+            ("teacher@holidayhub.local",)
+        ).fetchone()
+        answer = db.execute(
+            "SELECT id FROM answers WHERE submission_id=? AND question_id=?",
+            (submission_id, question_ids[0])
+        ).fetchone()
+
+        script_name = "zip-test-script.pdf"
+        script_path = Path(client.application.config["UPLOAD_DIR"]) / script_name
+        script_path.write_bytes(b"%PDF-1.4 original student script")
+
+        db.execute(
+            "UPDATE answers SET uploaded_file=? WHERE id=? AND organisation_id=?",
+            (script_name, answer["id"], student["organisation_id"])
+        )
+        db.execute(
+            """
+            INSERT INTO answer_drawings
+            (answer_id, organisation_id, storage_key,
+             original_filename, page_number, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                answer["id"], student["organisation_id"],
+                "cld_assessment_org_1/answer_drawings/zip-test.png",
+                "zip-test.png", student["id"], now()
+            )
+        )
+        db.execute(
+            """
+            INSERT INTO answer_annotations
+            (submission_id, question_id, page_number,
+             annotations_json, updated_by, updated_at, organisation_id)
+            VALUES (?, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                submission_id, question_ids[0],
+                json.dumps([{"type": "tick", "x": 0.2, "y": 0.3}]),
+                teacher["id"], now(), student["organisation_id"]
+            )
+        )
+        db.commit()
 
     # Teacher marks the script and uploads the original PDF guide.
     teacher_client = client.application.test_client()
@@ -716,6 +933,7 @@ def test_marked_test_zip_download_permissions_and_contents(client):
         marking_data[f'mark_{qid}'] = '5'
         marking_data[f'comment_{qid}'] = 'Good work from the student.'
 
+    marking_data['action'] = 'release'
     marking_data['marking_guide'] = (
         io.BytesIO(b'%PDF-1.4\n% test marking guide'),
         'marking_guide.pdf'
@@ -743,9 +961,10 @@ def test_marked_test_zip_download_permissions_and_contents(client):
         assert marked == len(question_ids)
 
         released = db.execute(
-            "SELECT results_released FROM tests WHERE id=1"
-        ).fetchone()[0]
-        assert released == 1
+            "SELECT submission_id FROM submission_releases WHERE submission_id=?",
+            (submission_id,)
+        ).fetchone()
+        assert released is not None
 
     # Student can download their own marked test immediately after release.
     client.post('/logout')
@@ -785,10 +1004,39 @@ def test_marked_test_zip_download_permissions_and_contents(client):
     assert student_download.mimetype == 'application/zip'
 
     with zipfile.ZipFile(io.BytesIO(student_download.data)) as archive:
-        assert set(archive.namelist()) == {
+        names = set(archive.namelist())
+        assert {
             'marked_test_report.html',
-            'marking_guide.pdf'
-        }
+            'marking_guide.pdf',
+            'student_answers_and_marks.json',
+            'teacher_annotations.json'
+        }.issubset(names)
+
+        answers_export = json.loads(
+            archive.read('student_answers_and_marks.json')
+        )
+        assert answers_export[0]['answer'] == '<script>student answer</script>'
+        assert answers_export[0]['teacher_comment'] == 'Good work from the student.'
+
+        annotations_export = json.loads(
+            archive.read('teacher_annotations.json')
+        )
+        assert isinstance(annotations_export, list)
+        assert annotations_export[0]['annotations'][0]['type'] == 'tick'
+
+        script_entry = 'student_script/zip-test-script.pdf'
+        assert script_entry in names
+        assert archive.read(script_entry).startswith(b'%PDF-1.4 original')
+
+        image_entries = [
+            name for name in names
+            if name.startswith('answer_images/question_')
+        ]
+        assert len(image_entries) == 1
+        assert archive.read(image_entries[0]).startswith(
+            bytes([137, 80, 78, 71, 13, 10, 26, 10])
+        )
+
         report = archive.read('marked_test_report.html').decode('utf-8')
         assert '&lt;script&gt;student answer&lt;/script&gt;' in report
         assert 'Good work from the student.' in report
@@ -844,7 +1092,7 @@ def test_marked_results_release_is_individual_per_student(app):
     with app.app_context():
         db = get_db()
         existing_student = db.execute(
-            "SELECT class_id FROM student_profiles "
+            "SELECT class_id, organisation_id FROM student_profiles "
             "WHERE user_id=(SELECT id FROM users "
             "WHERE email='student@holidayhub.local')"
         ).fetchone()
@@ -856,37 +1104,45 @@ def test_marked_results_release_is_individual_per_student(app):
             """
             INSERT INTO users (
                 full_name, email, phone, password_hash, role,
-                is_active, must_change_password, created_at
+                is_active, must_change_password, created_at, organisation_id
             )
-            VALUES (?, ?, ?, ?, 'student', 1, 0, ?)
+            VALUES (?, ?, ?, ?, 'student', 1, 0, ? , ?)
             """,
             (
                 'Second Approved Student',
                 'student2@holidayhub.local',
                 '0700000099',
                 generate_password_hash('Student2@123'),
-                now()
+                now(),
+                existing_student['organisation_id']
             )
         )
         student_b_id = cursor.lastrowid
 
         db.execute(
             """
-            INSERT INTO student_profiles (user_id, class_id)
-            VALUES (?, ?)
+            INSERT INTO student_profiles (user_id, class_id, organisation_id)
+            VALUES (?, ?, ?)
             """,
-            (student_b_id, existing_student['class_id'])
+            (
+                student_b_id,
+                existing_student['class_id'],
+                existing_student['organisation_id']
+            )
         )
 
         db.execute(
             """
             INSERT INTO payments (
                 student_id, amount, currency, reference,
-                status, verified_by, verified_at
+                status, verified_by, verified_at, organisation_id
             )
-            VALUES (?, 50000, 'UGX', ?, 'Approved/Paid', ?, ?)
+            VALUES (?, 50000, 'UGX', ?, 'Approved/Paid', ?, ?, ?)
             """,
-            (student_b_id, 'TEST-STUDENT-2', admin_id, now())
+            (
+                student_b_id, 'TEST-STUDENT-2', admin_id, now(),
+                existing_student['organisation_id']
+            )
         )
         db.commit()
 
@@ -943,6 +1199,7 @@ def test_marked_results_release_is_individual_per_student(app):
         marks_data[f'mark_{qid}'] = '5'
         marks_data[f'comment_{qid}'] = 'Good work.'
 
+    marks_data['action'] = 'release'
     marks_data['marking_guide'] = (
         io.BytesIO(b'%PDF-1.4\n% test guide'),
         'marking_guide.pdf'
@@ -995,12 +1252,48 @@ def test_marked_results_release_is_individual_per_student(app):
         f'/test-submission/{submission_b}/download'
     ).status_code == 403
 
+    # Released-results pages enforce ownership and individual release.
+    released_page_a = student_a.get(
+        f'/released-results/{submission_a}'
+    )
+    assert released_page_a.status_code == 200
+    assert (
+        f'/test-submission/{submission_a}/download'.encode()
+        in released_page_a.data
+    )
+    assert student_b.get(
+        f'/released-results/{submission_a}'
+    ).status_code == 403
+    assert student_b.get(
+        f'/released-results/{submission_b}'
+    ).status_code == 403
+
+    # The dashboard shows only individually released results.
+    dashboard_a = student_a.get('/dashboard')
+    dashboard_b = student_b.get('/dashboard')
+
+    assert dashboard_a.status_code == 200
+    assert dashboard_b.status_code == 200
+    assert (
+        f'/released-results/{submission_a}'.encode()
+        in dashboard_a.data
+    )
+    assert (
+        f'/released-results/{submission_a}'.encode()
+        not in dashboard_b.data
+    )
+    assert (
+        f'/released-results/{submission_b}'.encode()
+        not in dashboard_b.data
+    )
+
     # Teacher releases Student B's own result using a fresh form.
     marks_data_b = {}
     for qid in question_ids:
         marks_data_b[f'mark_{qid}'] = '5'
         marks_data_b[f'comment_{qid}'] = 'Good work.'
 
+    marks_data_b['action'] = 'release'
     response = teacher.post(
         f'/mark/{submission_b}',
         data=marks_data_b,
@@ -1020,6 +1313,20 @@ def test_marked_results_release_is_individual_per_student(app):
     assert student_b.get(
         f'/test-submission/{submission_b}/download'
     ).status_code == 200
+    assert student_b.get(
+        f'/released-results/{submission_b}'
+    ).status_code == 200
+
+    dashboard_b = student_b.get('/dashboard')
+    assert dashboard_b.status_code == 200
+    assert (
+        f'/released-results/{submission_b}'.encode()
+        in dashboard_b.data
+    )
+    assert (
+        f'/released-results/{submission_a}'.encode()
+        not in dashboard_b.data
+    )
 
 
 def test_second_student_device_takes_over_and_first_can_login_again(app):
@@ -1246,14 +1553,17 @@ def _add_permission_test_resource(client, title, filename, class_id=2):
 
     with client.application.app_context():
         db = get_db()
+        class_row = db.execute("SELECT organisation_id FROM classes WHERE id=?", (class_id,)).fetchone()
+        assert class_row is not None
+        organisation_id = class_row["organisation_id"]
         db.execute(
             """
             INSERT INTO resources
             (title, description, filename, level, class_id,
-             subject_id, topic, uploaded_by, created_at)
-            VALUES (?, '', ?, 'O-Level', ?, 1, 'Cells', 1, ?)
+             subject_id, topic, uploaded_by, created_at, organisation_id)
+            VALUES (?, '', ?, 'O-Level', ?, 1, 'Cells', 1, ?, ?)
             """,
-            (title, filename, class_id, now())
+            (title, filename, class_id, now(), organisation_id)
         )
         db.commit()
         return db.execute(
@@ -1265,18 +1575,26 @@ def _add_permission_test_resource(client, title, filename, class_id=2):
 def _add_second_s2_permission_test_student(client):
     with client.application.app_context():
         db = get_db()
+        class_row = db.execute(
+            "SELECT organisation_id FROM classes WHERE id=?",
+            (2,)
+        ).fetchone()
+        assert class_row is not None
+        organisation_id = class_row['organisation_id']
+
         db.execute(
             """
             INSERT INTO users
             (full_name, email, phone, password_hash, role,
-             is_active, must_change_password, created_at)
-            VALUES (?, ?, '', ?, 'student', 1, 0, ?)
+             is_active, must_change_password, created_at, organisation_id)
+            VALUES (?, ?, '', ?, 'student', 1, 0, ?, ?)
             """,
             (
                 'Second S2 Student',
                 'second-s2-permission-test@holidayhub.local',
                 generate_password_hash('SecondStudent@123'),
-                now()
+                now(),
+                organisation_id
             )
         )
         student_id = db.execute(
@@ -1287,10 +1605,10 @@ def _add_second_s2_permission_test_student(client):
         db.execute(
             """
             INSERT INTO student_profiles
-            (user_id, class_id, admission_no, guardian_contact)
-            VALUES (?, 2, ?, '')
+            (user_id, class_id, admission_no, guardian_contact, organisation_id)
+            VALUES (?, 2, ?, '', ?)
             """,
-            (student_id, 'HCH-TEST-S2-002')
+            (student_id, 'HCH-TEST-S2-002', organisation_id)
         )
         db.commit()
         return student_id
@@ -1668,3 +1986,637 @@ def test_library_pdf_cloudinary_upload_and_access(client, monkeypatch):
     assert download.status_code == 302
     assert download.location == "https://api.cloudinary.com/test-signed-pdf"
     assert signed[-1][2]["attachment"] is True
+
+
+def test_template_context_only_exposes_current_organisation_data(client, app):
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            """
+            INSERT INTO organisations
+                (name, code, status, contact_name, contact_email, created_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                "Other Science Hub",
+                "OTHERSCIENCE",
+                "Other Contact",
+                "other@example.com",
+                now(),
+            ),
+        )
+
+        other_org = db.execute(
+            "SELECT id FROM organisations WHERE code=?",
+            ("OTHERSCIENCE",),
+        ).fetchone()
+
+        other_org_id = other_org["id"]
+
+        db.execute(
+            """
+            INSERT INTO classes (level, name, organisation_id)
+            VALUES (?, ?, ?)
+            """,
+            ("O-Level", "Other Tenant Class", other_org_id),
+        )
+
+        db.execute(
+            """
+            INSERT INTO subjects (name, organisation_id)
+            VALUES (?, ?)
+            """,
+            ("Other Tenant Subject", other_org_id),
+        )
+
+        db.commit()
+
+    login(client, "admin@holidayhub.local", "Admin@123")
+
+    response = client.get("/tests")
+
+    assert response.status_code == 200
+    assert b"Other Tenant Class" not in response.data
+    assert b"Other Tenant Subject" not in response.data
+    assert b"S1" in response.data
+    assert b"Biology" in response.data
+
+
+def test_teacher_can_configure_paper_upload_per_question(client):
+    login(client, 'admin@holidayhub.local', 'Admin@123')
+
+    with client.application.app_context():
+        db = get_db()
+        class_id = db.execute(
+            "SELECT id FROM classes ORDER BY id LIMIT 1"
+        ).fetchone()['id']
+        subject_id = db.execute(
+            "SELECT id FROM subjects ORDER BY id LIMIT 1"
+        ).fetchone()['id']
+
+    response = client.post('/tests', data={
+        'title': 'Paper upload permissions regression test',
+        'class_id': str(class_id),
+        'subject_id': str(subject_id),
+        'topic': 'Paper uploads',
+        'opens_at': '2026-12-01T08:00',
+        'closes_at': '2026-12-02T08:00',
+        'max_marks': '15',
+        'instructions': 'Answer all questions.',
+        'question_1': 'Question one',
+        'question_2': 'Question two',
+        'question_3': 'Question three',
+        'allow_paper_upload_2': 'on',
+        'allow_paper_upload_3': 'on',
+    }, follow_redirects=True)
+
+    assert response.status_code == 200
+    assert b'Written test created' in response.data
+
+    with client.application.app_context():
+        db = get_db()
+        test_id = db.execute(
+            "SELECT id FROM tests WHERE title=?",
+            ('Paper upload permissions regression test',)
+        ).fetchone()['id']
+
+        questions = db.execute(
+            """
+            SELECT question_number, allow_drawing, allow_paper_upload
+            FROM questions
+            WHERE test_id=?
+            ORDER BY question_number
+            """,
+            (test_id,)
+        ).fetchall()
+
+        actual = {
+            q['question_number']: (
+                q['allow_drawing'],
+                q['allow_paper_upload']
+            )
+            for q in questions
+        }
+
+        assert actual == {
+            1: (0, 0),
+            2: (0, 1),
+            3: (0, 1),
+        }
+
+
+def test_assessment_image_access_enforces_student_ownership(
+    client, app, monkeypatch
+):
+    monkeypatch.setattr(
+        app_module.cloudinary.utils,
+        "private_download_url",
+        lambda *args, **kwargs: "https://example.test/private-image"
+    )
+
+    with app.app_context():
+        db = get_db()
+
+        student = db.execute(
+            "SELECT id, organisation_id FROM users "
+            "WHERE email=?",
+            ("student@holidayhub.local",)
+        ).fetchone()
+
+        admin = db.execute(
+            "SELECT id FROM users WHERE email=?",
+            ("admin@holidayhub.local",)
+        ).fetchone()
+
+        test = db.execute(
+            "SELECT id FROM tests ORDER BY id LIMIT 1"
+        ).fetchone()
+
+        question = db.execute(
+            "SELECT id FROM questions WHERE test_id=? "
+            "ORDER BY question_number LIMIT 1",
+            (test["id"],)
+        ).fetchone()
+
+        assert student and admin and test and question
+
+        organisation_id = student["organisation_id"]
+
+        reference = db.execute(
+            """
+            INSERT INTO question_reference_images
+            (question_id, organisation_id, storage_key,
+             original_filename, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                question["id"], organisation_id,
+                "cld_assessment_org_1/question_references/reference.png",
+                "reference.png", admin["id"], now()
+            )
+        )
+
+        own_submission = db.execute(
+            """
+            INSERT INTO submissions
+            (test_id, student_id, status, updated_at, organisation_id)
+            VALUES (?, ?, 'Draft', ?, ?)
+            """,
+            (test["id"], student["id"], now(), organisation_id)
+        )
+
+        own_answer = db.execute(
+            """
+            INSERT INTO answers
+            (submission_id, question_id, answer_text, organisation_id)
+            VALUES (?, ?, '', ?)
+            """,
+            (own_submission.lastrowid, question["id"], organisation_id)
+        )
+
+        own_drawing = db.execute(
+            """
+            INSERT INTO answer_drawings
+            (answer_id, organisation_id, storage_key,
+             original_filename, page_number, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                own_answer.lastrowid, organisation_id,
+                "cld_assessment_org_1/answer_drawings/own.png",
+                "own.png", student["id"], now()
+            )
+        )
+
+        other_submission = db.execute(
+            """
+            INSERT INTO submissions
+            (test_id, student_id, status, updated_at, organisation_id)
+            VALUES (?, ?, 'Draft', ?, ?)
+            """,
+            (test["id"], admin["id"], now(), organisation_id)
+        )
+
+        other_answer = db.execute(
+            """
+            INSERT INTO answers
+            (submission_id, question_id, answer_text, organisation_id)
+            VALUES (?, ?, '', ?)
+            """,
+            (other_submission.lastrowid, question["id"], organisation_id)
+        )
+
+        other_drawing = db.execute(
+            """
+            INSERT INTO answer_drawings
+            (answer_id, organisation_id, storage_key,
+             original_filename, page_number, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                other_answer.lastrowid, organisation_id,
+                "cld_assessment_org_1/answer_drawings/other.png",
+                "other.png", admin["id"], now()
+            )
+        )
+
+        db.commit()
+
+        reference_id = reference.lastrowid
+        own_drawing_id = own_drawing.lastrowid
+        other_drawing_id = other_drawing.lastrowid
+
+    login(client, "student@holidayhub.local", "Student@123")
+
+    reference_response = client.get(
+        f"/assessment-image/reference/{reference_id}"
+    )
+    assert reference_response.status_code == 302
+
+    own_response = client.get(
+        f"/assessment-image/drawing/{own_drawing_id}"
+    )
+    assert own_response.status_code == 302
+
+    other_response = client.get(
+        f"/assessment-image/drawing/{other_drawing_id}"
+    )
+    assert other_response.status_code == 403
+
+def test_audit_and_student_export_are_scoped_to_current_organisation(client, app):
+    with app.app_context():
+        db = get_db()
+        db.execute(
+            """
+            INSERT INTO organisations
+                (name, code, status, contact_name, contact_email, created_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                "Other Science Hub",
+                "OTHERSCIENCE",
+                "Other Contact",
+                "other@example.com",
+                now(),
+            ),
+        )
+        other_org_id = db.execute(
+            "SELECT id FROM organisations WHERE code=?",
+            ("OTHERSCIENCE",),
+        ).fetchone()["id"]
+
+        class_cursor = db.execute(
+            """
+            INSERT INTO classes (level, name, organisation_id)
+            VALUES (?, ?, ?)
+            """,
+            ("O-Level", "Other Tenant Class", other_org_id),
+        )
+        other_class_id = class_cursor.lastrowid
+
+        student_cursor = db.execute(
+            """
+            INSERT INTO users
+                (full_name, email, phone, password_hash, role,
+                 is_active, must_change_password, created_at, organisation_id)
+            VALUES (?, ?, '', ?, 'student', 1, 0, ?, ?)
+            """,
+            (
+                "Other Tenant Student",
+                "private-other-tenant@example.com",
+                generate_password_hash("OtherStudent@123"),
+                now(),
+                other_org_id,
+            ),
+        )
+        other_student_id = student_cursor.lastrowid
+
+        db.execute(
+            """
+            INSERT INTO student_profiles
+                (user_id, class_id, admission_no, guardian_contact, organisation_id)
+            VALUES (?, ?, ?, '', ?)
+            """,
+            (
+                other_student_id,
+                other_class_id,
+                "OTHER-001",
+                other_org_id,
+            ),
+        )
+        db.execute(
+            """
+            INSERT INTO payments
+                (student_id, amount, currency, reference, status,
+                 verified_by, verified_at, organisation_id)
+            VALUES (?, 50000, 'UGX', ?, 'Approved/Paid', NULL, ?, ?)
+            """,
+            (
+                other_student_id,
+                "OTHER-TENANT-PAYMENT",
+                now(),
+                other_org_id,
+            ),
+        )
+        db.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_id, action, target_type, target_id, details,
+                 created_at, organisation_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                other_student_id,
+                "other_tenant_private_action",
+                "student",
+                str(other_student_id),
+                "OTHER_TENANT_AUDIT_SECRET",
+                now(),
+                other_org_id,
+            ),
+        )
+
+        own_admin_id = db.execute(
+            "SELECT id FROM users WHERE email=?",
+            ("admin@holidayhub.local",),
+        ).fetchone()["id"]
+        own_org_id = db.execute(
+            "SELECT organisation_id FROM users WHERE id=?",
+            (own_admin_id,),
+        ).fetchone()["organisation_id"]
+        db.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_id, action, target_type, target_id, details,
+                 created_at, organisation_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                own_admin_id,
+                "own_tenant_visible_action",
+                "organisation",
+                str(own_org_id),
+                "OWN_TENANT_AUDIT_MARKER",
+                now(),
+                own_org_id,
+            ),
+        )
+        db.commit()
+
+    login(client, "admin@holidayhub.local", "Admin@123")
+
+    audit_response = client.get("/audit")
+    assert audit_response.status_code == 200
+    assert b"OWN_TENANT_AUDIT_MARKER" in audit_response.data
+    assert b"OTHER_TENANT_AUDIT_SECRET" not in audit_response.data
+    assert b"other_tenant_private_action" not in audit_response.data
+
+    export_response = client.get("/export/students.csv")
+    assert export_response.status_code == 200
+    assert export_response.mimetype == "text/csv"
+    assert b"private-other-tenant@example.com" not in export_response.data
+    assert b"student@holidayhub.local" in export_response.data
+
+
+def test_organisation_registration_creates_pending_org_and_inactive_owner(client, app):
+    response = client.post('/register', data={
+        'organisation_name': 'Kabale Science Academy',
+        'contact_name': 'Test Owner',
+        'email': 'owner@example.com',
+        'phone': '0700000000',
+        'password': 'StrongPassword123!',
+        'password_confirmation': 'StrongPassword123!'
+    })
+
+    assert response.status_code == 200
+    assert b'REGISTRATION RECEIVED' in response.data
+    assert b'ORG-' in response.data
+
+    with app.app_context():
+        db = get_db()
+        organisation = db.execute(
+            "SELECT * FROM organisations WHERE contact_email=?",
+            ('owner@example.com',)
+        ).fetchone()
+
+        assert organisation is not None
+        assert organisation['name'] == 'Kabale Science Academy'
+        assert organisation['status'] == 'pending'
+
+        owner = db.execute(
+            """
+            SELECT * FROM users
+            WHERE organisation_id=? AND email=?
+            """,
+            (organisation['id'], 'owner@example.com')
+        ).fetchone()
+
+        assert owner is not None
+        assert owner['role'] == 'admin'
+        assert owner['is_active'] == 0
+
+        relationship = db.execute(
+            """
+            SELECT * FROM organisation_owners
+            WHERE organisation_id=? AND user_id=?
+            """,
+            (organisation['id'], owner['id'])
+        ).fetchone()
+
+        assert relationship is not None
+
+
+def test_new_organisation_owner_cannot_login_before_activation(client):
+    response = client.post('/register', data={
+        'organisation_name': 'Pending Academy',
+        'contact_name': 'Pending Owner',
+        'email': 'pendingowner@example.com',
+        'password': 'StrongPassword123!',
+        'password_confirmation': 'StrongPassword123!'
+    })
+
+    assert response.status_code == 200
+
+    with client.application.app_context():
+        organisation = get_db().execute(
+            "SELECT code FROM organisations WHERE contact_email=?",
+            ('pendingowner@example.com',)
+        ).fetchone()
+
+    login_response = client.post('/login', data={
+        'organisation_code': organisation['code'],
+        'email': 'pendingowner@example.com',
+        'password': 'StrongPassword123!'
+    }, follow_redirects=True)
+
+    assert b'Sign-in failed' in login_response.data
+
+
+def test_registration_password_mismatch_creates_no_organisation(client, app):
+    response = client.post('/register', data={
+        'organisation_name': 'Mismatch Academy',
+        'contact_name': 'Test Owner',
+        'email': 'mismatch@example.com',
+        'password': 'StrongPassword123!',
+        'password_confirmation': 'DifferentPassword123!'
+    })
+
+    assert response.status_code == 200
+    assert b'password confirmation does not match' in response.data
+
+    with app.app_context():
+        count = get_db().execute(
+            "SELECT COUNT(*) FROM organisations WHERE contact_email=?",
+            ('mismatch@example.com',)
+        ).fetchone()[0]
+
+    assert count == 0
+
+
+def test_same_email_can_register_separate_organisations(client, app):
+    registration_data = {
+        'contact_name': 'Shared Email Owner',
+        'email': 'shared@example.com',
+        'password': 'StrongPassword123!',
+        'password_confirmation': 'StrongPassword123!'
+    }
+
+    first = client.post('/register', data={
+        **registration_data,
+        'organisation_name': 'First Independent Academy'
+    })
+    second = client.post('/register', data={
+        **registration_data,
+        'organisation_name': 'Second Independent Academy'
+    })
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    with app.app_context():
+        db = get_db()
+        organisations = db.execute(
+            "SELECT id, code FROM organisations WHERE contact_email=?",
+            ('shared@example.com',)
+        ).fetchall()
+
+        assert len(organisations) == 2
+        assert organisations[0]['code'] != organisations[1]['code']
+
+        owners = db.execute(
+            """
+            SELECT organisation_id, email, is_active
+            FROM users
+            WHERE email=?
+            """,
+            ('shared@example.com',)
+        ).fetchall()
+
+        assert len(owners) == 2
+        assert owners[0]['organisation_id'] != owners[1]['organisation_id']
+        assert all(owner['is_active'] == 0 for owner in owners)
+
+
+def test_registration_does_not_change_existing_holiday_science_tenant(client, app):
+    with app.app_context():
+        db = get_db()
+        original = db.execute(
+            "SELECT id, status FROM organisations WHERE code='HOLIDAYSCIENCE'"
+        ).fetchone()
+
+    response = client.post('/register', data={
+        'organisation_name': 'Another Independent School',
+        'contact_name': 'New Owner',
+        'email': 'newowner@example.com',
+        'password': 'StrongPassword123!',
+        'password_confirmation': 'StrongPassword123!'
+    })
+
+    assert response.status_code == 200
+
+    with app.app_context():
+        db = get_db()
+        unchanged = db.execute(
+            "SELECT id, status FROM organisations WHERE code='HOLIDAYSCIENCE'"
+        ).fetchone()
+
+        assert unchanged['id'] == original['id']
+        assert unchanged['status'] == original['status']
+
+        existing_admin = db.execute(
+            """
+            SELECT id, is_active FROM users
+            WHERE organisation_id=? AND email='admin@holidayhub.local'
+            """,
+            (original['id'],)
+        ).fetchone()
+
+        assert existing_admin is not None
+        assert existing_admin['is_active'] == 1
+
+
+def test_subscription_plan_seeder_is_idempotent(app):
+    expected = {
+        "Starter (Quarterly)": (125000, "quarterly"),
+        "Starter (Annual)": (500000, "annual"),
+        "Professional (Quarterly)": (250000, "quarterly"),
+        "Professional (Annual)": (1000000, "annual"),
+        "Premium (Quarterly)": (500000, "quarterly"),
+        "Premium (Annual)": (2000000, "annual"),
+    }
+
+    with app.app_context():
+        db = get_db()
+
+        rows = db.execute(
+            """
+            SELECT name, amount, currency, billing_interval,
+                   max_students, max_staff, storage_limit_mb, is_active
+            FROM subscription_plans
+            ORDER BY name
+            """
+        ).fetchall()
+
+        assert len(rows) == 6
+
+        for plan in rows:
+            amount, interval = expected[plan["name"]]
+            assert float(plan["amount"]) == amount
+            assert plan["currency"] == "UGX"
+            assert plan["billing_interval"] == interval
+            assert plan["max_students"] is None
+            assert plan["max_staff"] is None
+            assert plan["storage_limit_mb"] is None
+            assert plan["is_active"] == 1
+
+        # Simulate a Platform Super Admin editing a plan.
+        db.execute(
+            """
+            UPDATE subscription_plans
+            SET amount = 135000, is_active = 0
+            WHERE name = ?
+            """,
+            ("Starter (Quarterly)",),
+        )
+        db.commit()
+
+        # Running the seeder again must not overwrite those changes.
+        seed_subscription_plans(db)
+
+        edited = db.execute(
+            """
+            SELECT amount, is_active
+            FROM subscription_plans
+            WHERE name = ?
+            """,
+            ("Starter (Quarterly)",),
+        ).fetchone()
+
+        assert float(edited["amount"]) == 135000
+        assert edited["is_active"] == 0
+
+        total = db.execute(
+            "SELECT COUNT(*) AS total FROM subscription_plans"
+        ).fetchone()["total"]
+        assert total == 6

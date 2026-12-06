@@ -45,6 +45,8 @@
                         <td class="mono">{{ p.reference }}</td>
                         <td>
                             <form method="post" action="{{ url_for('approve_student', student_id=p.student_id) }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                                 <button class="btn tiny" type="submit">Approve</button>
                             </form>
                         </td>
@@ -60,6 +62,8 @@
         <div class="panel form-panel">
             <h2>Publish an announcement</h2>
             <form method="post" action="{{ url_for('create_announcement') }}" class="form-grid">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
                 <label>Title<input name="title" required></label>
                 <label>Target level
                     <select name="target_level">

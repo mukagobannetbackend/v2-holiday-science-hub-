@@ -19,8 +19,10 @@
     {% set extension = script_file.rsplit('.', 1)[-1].lower() %}
 
     {% if extension in ['png', 'jpg', 'jpeg'] %}
-        <div class="script-image-viewer">
+        <div class="script-image-viewer annotation-stage"
+             data-annotation-key="0:1">
             <img src="{{ script_url }}" alt="Uploaded handwritten student script">
+            <canvas class="annotation-layer" aria-label="Script annotation layer"></canvas>
         </div>
     {% elif extension == 'pdf' %}
         <div class="script-pdf-toolbar">
@@ -31,8 +33,12 @@
             <span id="script-zoom">100%</span>
             <button class="btn tiny" id="script-zoom-in" type="button">+</button>
         </div>
-        <div class="script-pdf-stage">
+        <div class="script-pdf-stage annotation-stage"
+             data-annotation-key="0:1">
             <canvas id="script-pdf-canvas"></canvas>
+            <canvas id="script-pdf-annotations"
+                    class="annotation-layer"
+                    aria-label="PDF annotation layer"></canvas>
         </div>
         <p id="script-pdf-status" class="muted" role="status">Loading script...</p>
         <div id="script-pdf-error" class="flash error" hidden>
@@ -59,6 +65,27 @@
 </section>
 
 <form method="post" enctype="multipart/form-data" class="marking-sheet">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    <input type="hidden" name="annotations_payload"
+           id="annotations-payload" value="{}">
+
+    <section class="panel annotation-toolbar" aria-label="Digital marking tools">
+        <h2>Digital marking tools</h2>
+        <p class="muted">Select a tool, then mark directly on the student's work.</p>
+
+        <div class="annotation-tools">
+            <button type="button" class="btn tiny" data-annotation-tool="tick">Green tick</button>
+            <button type="button" class="btn tiny" data-annotation-tool="cross">Red cross</button>
+            <button type="button" class="btn tiny" data-annotation-tool="highlight">Highlight</button>
+            <button type="button" class="btn tiny" data-annotation-tool="circle">Circle</button>
+            <button type="button" class="btn tiny" data-annotation-tool="arrow">Arrow</button>
+            <button type="button" class="btn tiny" data-annotation-tool="comment">Comment</button>
+            <button type="button" class="btn tiny ghost" id="annotation-undo">Undo</button>
+            <button type="button" class="btn tiny ghost" id="annotation-redo">Redo</button>
+        </div>
+        <p class="muted" id="annotation-tool-status" role="status">Selected tool: Green tick</p>
+    </section>
     <article class="question-card">
         <h2>Upload or replace marking guide</h2>
         <label>Marking guide PDF
@@ -72,22 +99,262 @@
             <span>QUESTION {{ q.question_number }} - {{ q.marks }} marks</span>
             <label>Mark
                 <input name="mark_{{ q.id }}" type="number" min="0"
-                       max="{{ q.marks }}" step="0.5" value="0">
+                       max="{{ q.marks }}" step="0.5" value="{{ q.marks_awarded if q.marks_awarded is not none else 0 }}">
             </label>
         </div>
         <h2>{{ q.question_text }}</h2>
         <div class="student-answer">{{ q.answer_text or 'No typed answer supplied.' }}</div>
+
+        {% if q.uploaded_images %}
+        <div class="student-answer-images">
+            <h3>Uploaded answer images</h3>
+            {% for image in q.uploaded_images %}
+            <figure>
+                <div class="annotation-stage answer-annotation-stage"
+                     data-annotation-key="{{ q.id }}:{{ image.page_number }}">
+                    <img
+                        src="{{ url_for('view_assessment_image', kind='drawing', image_id=image.id) }}"
+                        alt="Student answer image {{ loop.index }}"
+                        loading="lazy"
+                    >
+                    <canvas class="annotation-layer"
+                            aria-label="Answer image annotation layer"></canvas>
+                </div>
+                <figcaption>
+                    {{ image.original_filename }} · Page {{ image.page_number }}
+                </figcaption>
+            </figure>
+            {% endfor %}
+        </div>
+        {% endif %}
         <label>Teacher comment
-            <textarea name="comment_{{ q.id }}" placeholder="Feedback for this question"></textarea>
+            <textarea name="comment_{{ q.id }}" placeholder="Feedback for this question">{{ q.teacher_comment or "" }}</textarea>
         </label>
     </article>
     {% endfor %}
-    <button class="btn primary" type="submit">Save marks and release result</button>
+    <div class="sticky-actions">
+        <button class="btn ghost" type="submit" name="action" value="save">
+            Save marks without releasing
+        </button>
+        <button class="btn primary" type="submit" name="action" value="release"
+                onclick="return confirm('Release this student’s results now?')">
+            Save and release results
+        </button>
+    </div>
 </form>
 {% endblock %}
 
 {% block scripts %}
 {{ super() }}
+<script>
+(function () {
+    const form = document.querySelector('.marking-sheet');
+    const payload = document.getElementById('annotations-payload');
+    const status = document.getElementById('annotation-tool-status');
+    if (!form || !payload) return;
+
+    const annotations = JSON.parse(JSON.stringify({{ initial_annotations|tojson }} || {}));
+    const undoStack = [];
+    const redoStack = [];
+    let selectedTool = 'tick';
+    let activeKey = null;
+
+    function items(key) {
+        if (!Array.isArray(annotations[key])) annotations[key] = [];
+        return annotations[key];
+    }
+
+    function draw(canvas) {
+        if (!canvas || !canvas.width || !canvas.height) return;
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+
+        (annotations[canvas.dataset.annotationKey] || []).forEach(function (a) {
+            const x = a.x * w, y = a.y * h;
+            const x2 = (a.x2 ?? a.x) * w, y2 = (a.y2 ?? a.y) * h;
+
+            ctx.save();
+            ctx.lineWidth = Math.max(3, w * 0.004);
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            if (a.type === 'tick' || a.type === 'cross') {
+                ctx.font = `bold ${Math.max(28, w * 0.065)}px sans-serif`;
+                ctx.fillStyle = a.type === 'tick' ? '#159447' : '#dc2626';
+                ctx.fillText(a.type === 'tick' ? '✓' : '✗', x, y);
+            } else if (a.type === 'highlight') {
+                ctx.strokeStyle = 'rgba(255, 220, 0, 0.38)';
+                ctx.lineWidth = Math.max(16, w * 0.035);
+                ctx.beginPath();
+                ctx.moveTo(x, y);
+                ctx.lineTo(x2, y2);
+                ctx.stroke();
+            } else if (a.type === 'circle') {
+                ctx.strokeStyle = '#dc2626';
+                ctx.beginPath();
+                ctx.ellipse(x, y, Math.max(8, Math.abs(x2-x)), Math.max(8, Math.abs(y2-y)), 0, 0, Math.PI * 2);
+                ctx.stroke();
+            } else if (a.type === 'arrow') {
+                ctx.strokeStyle = '#2563eb';
+                ctx.fillStyle = '#2563eb';
+                ctx.beginPath();
+                ctx.moveTo(x, y);
+                ctx.lineTo(x2, y2);
+                ctx.stroke();
+                const angle = Math.atan2(y2-y, x2-x);
+                const head = Math.max(12, w * 0.018);
+                ctx.beginPath();
+                ctx.moveTo(x2, y2);
+                ctx.lineTo(x2-head*Math.cos(angle-0.45), y2-head*Math.sin(angle-0.45));
+                ctx.lineTo(x2-head*Math.cos(angle+0.45), y2-head*Math.sin(angle+0.45));
+                ctx.closePath();
+                ctx.fill();
+            } else if (a.type === 'comment') {
+                ctx.font = `${Math.max(15, w * 0.022)}px sans-serif`;
+                const lines = String(a.text || '').split('\n');
+                const lineHeight = Math.max(20, w * 0.027);
+                const boxWidth = Math.min(w * 0.55, Math.max(130, ...lines.map(t => ctx.measureText(t).width + 16)));
+                ctx.fillStyle = 'rgba(255,255,220,0.96)';
+                ctx.strokeStyle = '#b45309';
+                ctx.fillRect(x, y, boxWidth, lines.length * lineHeight + 12);
+                ctx.strokeRect(x, y, boxWidth, lines.length * lineHeight + 12);
+                ctx.fillStyle = '#78350f';
+                lines.forEach((line, i) => ctx.fillText(line, x + 8, y + lineHeight * (i + 1)));
+            }
+            ctx.restore();
+        });
+    }
+
+    function resizeStage(stage, width, height) {
+        const canvas = stage.querySelector('.annotation-layer');
+        if (!canvas || !width || !height) return;
+
+        const ratio = window.devicePixelRatio || 1;
+        canvas.style.width = width + 'px';
+        canvas.style.height = height + 'px';
+        canvas.width = Math.round(width * ratio);
+        canvas.height = Math.round(height * ratio);
+        draw(canvas);
+    }
+
+    window.resizeAnnotationStage = function (stage, width, height, key) {
+        if (key) stage.dataset.annotationKey = key;
+        const canvas = stage.querySelector('.annotation-layer');
+        if (canvas) canvas.dataset.annotationKey = stage.dataset.annotationKey;
+        resizeStage(stage, width, height);
+    };
+
+    function prepareImageStage(stage) {
+        const img = stage.querySelector('img');
+        if (!img) return;
+
+        function size() {
+            const rect = img.getBoundingClientRect();
+            if (rect.width && rect.height) {
+                stage.dataset.annotationKey = stage.dataset.annotationKey;
+                const canvas = stage.querySelector('.annotation-layer');
+                canvas.dataset.annotationKey = stage.dataset.annotationKey;
+                resizeStage(stage, rect.width, rect.height);
+            }
+        }
+
+        if (img.complete) size();
+        else img.addEventListener('load', size, { once: true });
+
+        if (window.ResizeObserver) {
+            new ResizeObserver(size).observe(img);
+        }
+    }
+
+    document.querySelectorAll('.annotation-stage').forEach(function (stage) {
+        if (stage.querySelector('img')) prepareImageStage(stage);
+    });
+
+    document.querySelectorAll('[data-annotation-tool]').forEach(function (button) {
+        button.addEventListener('click', function () {
+            selectedTool = button.dataset.annotationTool;
+            status.textContent = 'Selected tool: ' + button.textContent;
+        });
+    });
+
+    document.querySelectorAll('.annotation-layer').forEach(function (canvas) {
+        const stage = canvas.closest('.annotation-stage');
+        canvas.dataset.annotationKey = stage.dataset.annotationKey;
+
+        let start = null;
+
+        function point(event) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+                y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
+            };
+        }
+
+        canvas.addEventListener('pointerdown', function (event) {
+            if (!canvas.width || !canvas.height) return;
+            event.preventDefault();
+            activeKey = canvas.dataset.annotationKey;
+            start = point(event);
+            canvas.setPointerCapture(event.pointerId);
+        });
+
+        canvas.addEventListener('pointerup', function (event) {
+            if (!start) return;
+            const end = point(event);
+            const key = canvas.dataset.annotationKey;
+            const before = JSON.stringify(items(key));
+            const annotation = {
+                type: selectedTool,
+                x: start.x, y: start.y,
+                x2: end.x, y2: end.y
+            };
+
+            if (selectedTool === 'comment') {
+                const message = prompt('Enter your marking comment:');
+                if (message === null || !message.trim()) {
+                    start = null;
+                    return;
+                }
+                annotation.text = message.trim().slice(0, 500);
+            }
+
+            items(key).push(annotation);
+            undoStack.push({ key: key, before: before });
+            redoStack.length = 0;
+            draw(canvas);
+            start = null;
+        });
+
+        canvas.addEventListener('pointercancel', function () {
+            start = null;
+        });
+    });
+
+    document.getElementById('annotation-undo').addEventListener('click', function () {
+        const action = undoStack.pop();
+        if (!action) return;
+        redoStack.push({ key: action.key, before: JSON.stringify(items(action.key)) });
+        annotations[action.key] = JSON.parse(action.before);
+        document.querySelectorAll('.annotation-layer').forEach(draw);
+    });
+
+    document.getElementById('annotation-redo').addEventListener('click', function () {
+        const action = redoStack.pop();
+        if (!action) return;
+        undoStack.push({ key: action.key, before: JSON.stringify(items(action.key)) });
+        annotations[action.key] = JSON.parse(action.before);
+        document.querySelectorAll('.annotation-layer').forEach(draw);
+    });
+
+    form.addEventListener('submit', function () {
+        payload.value = JSON.stringify(annotations);
+    });
+})();
+</script>
+
 {% if script_file and script_file.rsplit('.', 1)[-1].lower() == 'pdf' %}
 <script src="{{ url_for('static', filename='pdfjs/pdf.min.js') }}"></script>
 <script>
@@ -128,7 +395,7 @@
             canvas.width = Math.floor(viewport.width * ratio);
             canvas.height = Math.floor(viewport.height * ratio);
             canvas.style.width = viewport.width + 'px';
-            canvas.style.maxWidth = '100%';
+            canvas.style.maxWidth = 'none';
             canvas.style.height = 'auto';
 
             await page.render({
@@ -136,6 +403,16 @@
                 viewport: viewport,
                 transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : null
             }).promise;
+
+            const annotationStage = canvas.closest('.annotation-stage');
+            if (annotationStage && window.resizeAnnotationStage) {
+                window.resizeAnnotationStage(
+                    annotationStage,
+                    viewport.width,
+                    viewport.height,
+                    `0:${pageNumber}`
+                );
+            }
 
             status.textContent = 'Script loaded successfully.';
             controls();
