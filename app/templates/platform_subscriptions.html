@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subscriptions & Plans | Holiday Science Hub</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1120;color:#e7edf7;font-family:Inter,Arial,sans-serif}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:250px;background:#111b2c;border-right:1px solid #26344b;padding:25px 16px;flex-shrink:0}
+.brand{font-size:17px;font-weight:800;padding:8px 10px 25px}
+.brand small{display:block;color:#83aee9;font-size:10px;letter-spacing:1.5px;margin-top:7px}
+.navtitle{font-size:10px;color:#71839d;font-weight:800;letter-spacing:1.5px;margin:23px 10px 9px}
+.nav a{display:block;color:#aebbd0;text-decoration:none;padding:11px 12px;border-radius:8px;font-size:13px;margin:3px 0}
+.nav a.active,.nav a:hover{background:#203655;color:#fff}
+.main{flex:1;min-width:0;padding:30px 34px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:25px}
+.eyebrow{color:#83aee9;font-size:10px;font-weight:800;letter-spacing:1.7px}
+h1{font-size:27px;margin:7px 0}
+h2{font-size:16px;margin:0}
+.muted{color:#8e9eb5;font-size:13px}
+.account{font-size:12px;color:#b7c5d9;text-align:right}
+.account a{color:#8fbaff;text-decoration:none}
+.section{background:#141f32;border:1px solid #293a54;border-radius:13px;margin-bottom:22px;overflow:hidden}
+.sectionhead{display:flex;justify-content:space-between;align-items:center;padding:19px 21px;border-bottom:1px solid #293a54;gap:12px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;min-width:760px}
+th,td{padding:13px 15px;border-bottom:1px solid #25344a;font-size:12px;white-space:nowrap}
+th{color:#8194af;font-weight:700}
+td{color:#d2dceb}
+.status{display:inline-block;padding:5px 9px;border-radius:20px;background:#263750;color:#b8d5ff;font-size:11px}
+.status.inactive{background:#49351f;color:#f5c98c}
+.empty{padding:28px;color:#91a2b9;font-size:13px}
+.note{padding:14px 18px;color:#91a2b9;font-size:12px;line-height:1.6}.plan-edit{padding:10px 0;min-width:240px}.plan-edit summary{color:#8fbaff;cursor:pointer}.plan-edit label{display:block;color:#aebbd0;font-size:11px;margin:9px 0 4px}.plan-edit input,.plan-edit textarea,.plan-edit select{width:100%;padding:8px;border:1px solid #40516b;border-radius:6px;background:#0b1120;color:#e7edf7}.plan-edit button{margin-top:12px;padding:9px 13px;border:0;border-radius:6px;background:#2864a5;color:white;cursor:pointer}
+.back{color:#8fbaff;text-decoration:none;font-size:12px}
+@media(max-width:700px){
+.layout{display:block}.sidebar{width:100%;padding:14px}
+.nav{display:flex;overflow:auto;gap:5px}.navtitle{display:none}
+.nav a{white-space:nowrap}.main{padding:22px 15px}
+.top{align-items:flex-start}.account{max-width:130px}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+  <div class="brand">HOLIDAY SCIENCE HUB<small>PLATFORM CONTROL CENTRE</small></div>
+  <div class="navtitle">OVERVIEW</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_dashboard') }}">Dashboard</a>
+  </nav>
+  <div class="navtitle">PLATFORM MANAGEMENT</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_organisations') }}">Organisations</a>
+    <a class="active" href="{{ url_for('platform_subscriptions') }}">Subscriptions & Plans</a>
+    <a href="#payments">Payments & Reconciliation</a>
+    <a href="{{ url_for('platform_administrators') }}">Administrators</a>
+  </nav>
+  <div class="navtitle">GOVERNANCE</div>
+  <nav class="nav">
+    <a href="#security">Security Centre</a>
+    <a href="{{ url_for('platform_audit') }}">Audit & Activity Logs</a>
+    <a href="#messaging">Messaging Centre</a>
+    <a href="#analytics">Analytics & Reports</a>
+    <a href="#settings">Platform Settings</a>
+  </nav>
+</aside>
+
+<main class="main">
+  <header class="top">
+    <div>
+      <div class="eyebrow">PLATFORM OPERATIONS / BILLING</div>
+      <h1>Subscriptions & Plans</h1>
+      <div class="muted">Review configured plans and subscription terms across organisations.</div>
+    </div>
+    <div class="account">
+      {{ admin.full_name }}<br>{{ admin.email }}<br><br>
+      <a href="{{ url_for('platform_dashboard') }}">← Back to dashboard</a>
+    </div>
+  </header>
+
+  <section class="section">
+    <div class="sectionhead">
+      <h2>Configured subscription plans</h2>
+      <span class="muted">{{ plans|length }} plans</span>
+    </div>
+    {% if plans %}
+    <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Plan</th><th>Current price</th><th>Billing interval</th>
+          <th>Students</th><th>Staff</th><th>Storage (MB)</th><th>Status</th><th>Manage</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for plan in plans %}
+        <tr>
+          <td>{{ plan.name }}</td>
+          <td>{{ plan.currency }} {{ "{:,.2f}".format(plan.amount|float) }}</td>
+          <td>{{ plan.billing_interval|capitalize }}</td>
+          <td>{{ plan.max_students if plan.max_students is not none else 'Unlimited' }}</td>
+          <td>{{ plan.max_staff if plan.max_staff is not none else 'Unlimited' }}</td>
+          <td>{{ plan.storage_limit_mb if plan.storage_limit_mb is not none else 'Not set' }}</td>
+          <td>
+            {% if plan.is_active %}
+              <span class="status">Active</span>
+            {% else %}
+              <span class="status inactive">Inactive</span>
+            {% endif %}
+          </td>
+          <td>
+            <details class="plan-edit">
+              <summary>Edit plan</summary>
+              <form method="post" action="{{ url_for('platform_subscription_plan_edit', plan_id=plan.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label>Plan name</label>
+                <input name="name" maxlength="120" required value="{{ plan.name }}">
+                <label>Description</label>
+                <textarea name="description" maxlength="1000" rows="3">{{ plan.description }}</textarea>
+                <label>Price</label>
+                <input name="amount" type="number" min="0" max="999999999999.99" step="0.01" required value="{{ plan.amount }}">
+                <label>Currency</label>
+                <input name="currency" maxlength="3" pattern="[A-Za-z]{3}" required value="{{ plan.currency }}">
+                <label>Billing interval</label>
+                <select name="billing_interval" required>
+                  {% for interval in ['monthly', 'quarterly', 'annual'] %}
+                    <option value="{{ interval }}" {% if plan.billing_interval == interval %}selected{% endif %}>{{ interval|capitalize }}</option>
+                  {% endfor %}
+                </select>
+                <label>Maximum students (blank means unlimited)</label>
+                <input name="max_students" type="number" min="1" step="1" value="{{ plan.max_students if plan.max_students is not none else '' }}">
+                <label>Maximum staff (blank means unlimited)</label>
+                <input name="max_staff" type="number" min="1" step="1" value="{{ plan.max_staff if plan.max_staff is not none else '' }}">
+                <label>Storage limit MB (blank means not set)</label>
+                <input name="storage_limit_mb" type="number" min="1" step="1" value="{{ plan.storage_limit_mb if plan.storage_limit_mb is not none else '' }}">
+                <label><input type="checkbox" name="is_active" value="1" {% if plan.is_active %}checked{% endif %} style="width:auto"> Available for new subscriptions</label>
+                <button type="submit">Save plan changes</button>
+              </form>
+            </details>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% else %}
+      <div class="empty">No subscription plans have been configured.</div>
+    {% endif %}
+    <div class="note">These are the current plan settings. Existing subscriptions retain their recorded price snapshots.</div>
+  </section>
+
+  <section class="section">
+    <div class="sectionhead">
+      <h2>Organisation subscriptions</h2>
+      <span class="muted">{{ subscriptions|length }} organisation records</span>
+    </div>
+    {% if subscriptions %}
+    <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Organisation</th><th>Organisation status</th>
+          <th>Subscription</th><th>Plan at purchase</th>
+          <th>Agreed price</th><th>Discount</th><th>Final amount</th>
+          <th>Starts</th><th>Expires</th><th>Grace ends</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for item in subscriptions %}
+        <tr>
+          <td>
+            <a href="{{ url_for('platform_organisation_detail', organisation_id=item.organisation_id) }}" style="color:#60a5fa;text-decoration:none">
+              {{ item.organisation_name }}
+            </a>
+            <br><span class="muted">{{ item.organisation_code }}</span>
+          </td>
+          <td><span class="status">{{ item.organisation_status }}</span></td>
+          <td>
+            {% if item.subscription_id %}
+              <span class="status">{{ item.subscription_status }}</span>
+            {% else %}
+              <span class="status inactive">No subscription</span>
+            {% endif %}
+          </td>
+          <td>{{ item.plan_name or '—' }}</td>
+          <td>
+            {% if item.subscription_id %}
+              {{ item.agreed_currency }} {{ "{:,.2f}".format(item.agreed_amount|float) }}
+              <br><span class="muted">{{ item.agreed_billing_interval }}</span>
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if item.subscription_id %}
+              {{ item.agreed_currency }} {{ "{:,.2f}".format((item.discount_amount_snapshot or 0)|float) }}
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if item.subscription_id and item.final_amount_snapshot is not none %}
+              {{ item.agreed_currency }} {{ "{:,.2f}".format(item.final_amount_snapshot|float) }}
+            {% elif item.subscription_id %}
+              {{ item.agreed_currency }} {{ "{:,.2f}".format(item.agreed_amount|float) }}
+            {% else %}—{% endif %}
+          </td>
+          <td>{{ item.starts_at or '—' }}</td>
+          <td>{{ item.ends_at or '—' }}</td>
+          <td>{{ item.grace_ends_at or '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% else %}
+      <div class="empty">No organisations have been registered yet.</div>
+    {% endif %}
+    <div class="note">Plan settings can be edited here. Existing organisation subscription records remain read-only on this page. Changes affect the current catalogue only; historic purchase snapshots are preserved. Subscription activation and payment verification are managed separately.</div>
+  </section>
+</main>
+</div>
+</body>
+</html>

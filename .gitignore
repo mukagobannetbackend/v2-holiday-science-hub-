@@ -32,3 +32,6 @@ backups/
 *-before-*.py
 *-before-*.html
 instance/*.bak
+
+# Local-only development secrets
+instance/local_*.key

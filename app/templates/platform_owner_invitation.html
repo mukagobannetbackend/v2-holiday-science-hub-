@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Owner Invitation | Holiday Science Hub</title>
+    <style>
+        body{margin:0;padding:30px;background:#101827;color:#e5e7eb;font-family:Arial,sans-serif}
+        main{max-width:760px;margin:40px auto;padding:28px;background:#1e293b;border:1px solid #334155;border-radius:12px}
+        p{line-height:1.6;color:#cbd5e1}
+        .link{display:block;overflow-wrap:anywhere;padding:15px;background:#0f172a;border:1px solid #475569;border-radius:7px;color:#93c5fd}
+        .warning{padding:13px;background:#422006;border-radius:7px;color:#fde68a}
+        a{color:#93c5fd}
+    </style>
+</head>
+<body>
+<main>
+    <h1>Organisation approved</h1>
+    <p>
+        <strong>{{ organisation['name'] }}</strong> is now active.
+        A one-time password-setup invitation has been generated for its owner.
+    </p>
+
+    <h2>Private owner invitation link</h2>
+    <p class="warning">
+        This is the only time this link will be displayed. Copy it now and
+        share it privately with the registered organisation owner.
+        Do not send it to a group or publish it.
+    </p>
+
+    <a class="link" href="{{ invitation_url }}">{{ invitation_url }}</a>
+
+    <p>Invitation expiry: {{ expires_at }} (UTC).</p>
+    <p>
+        The owner must use this link to set a password before signing in.
+        Approval does not activate a paid subscription or verify payment.
+    </p>
+
+    <p><a href="{{ url_for('platform_organisations') }}">Return to organisation management</a></p>
+</main>
+</body>
+</html>

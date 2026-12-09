@@ -1362,3 +1362,195 @@ def test_promotion_redemptions_enforce_tenant_and_duplicate_safety(db):
     ).fetchone()["total"] == 1
 
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def _prepare_v0022_database(db):
+    from app.migrations.versions.v0004_platform_foundation import (
+        upgrade as create_platform_foundation,
+    )
+    from app.migrations.versions.v0015_organisation_owners import (
+        upgrade as create_organisation_owners,
+    )
+    from app.migrations.versions.v0022_subscription_entitlements_and_terms import (
+        upgrade as add_subscription_entitlements_and_terms,
+    )
+
+    create_platform_foundation(db)
+
+    db.execute("""
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            organisation_id INTEGER NOT NULL,
+            UNIQUE (organisation_id, id)
+        )
+    """)
+
+    for code in ("TERMSORG1", "TERMSORG2"):
+        db.execute("""
+            INSERT INTO organisations
+                (name, code, contact_name, contact_email, created_at)
+            VALUES (?, ?, 'Contact', ?, '2026-12-08T00:00:00Z')
+        """, (code, code, f"{code.lower()}@example.test"))
+
+    create_organisation_owners(db)
+
+    db.execute("""
+        INSERT INTO users (id, organisation_id)
+        VALUES (101, 1), (202, 2)
+    """)
+
+    add_subscription_entitlements_and_terms(db)
+
+
+def test_v0022_seeds_configurable_grace_period(db):
+    _prepare_v0022_database(db)
+
+    setting = db.execute("""
+        SELECT setting_value
+        FROM platform_settings
+        WHERE setting_key='grace_period_days'
+    """).fetchone()
+
+    assert setting["setting_value"] == "7"
+
+    db.execute("""
+        UPDATE platform_settings
+        SET setting_value='14'
+        WHERE setting_key='grace_period_days'
+    """)
+
+    from app.migrations.versions.v0022_subscription_entitlements_and_terms import (
+        upgrade,
+    )
+    upgrade(db)
+
+    setting = db.execute("""
+        SELECT setting_value
+        FROM platform_settings
+        WHERE setting_key='grace_period_days'
+    """).fetchone()
+
+    assert setting["setting_value"] == "14"
+
+
+def test_v0022_records_terms_acceptance_for_correct_tenant(db):
+    _prepare_v0022_database(db)
+
+    db.execute("""
+        INSERT INTO platform_terms_versions
+            (version, terms_text, published_at, is_current)
+        VALUES ('2026-12-v1', 'Published test terms',
+                '2026-12-08T00:00:00Z', 1)
+    """)
+
+    db.execute("""
+        INSERT INTO organisation_terms_acceptances
+            (organisation_id, terms_version, accepted_by_user_id, accepted_at)
+        VALUES (1, '2026-12-v1', 101, '2026-12-08T01:00:00Z')
+    """)
+
+    acceptance = db.execute("""
+        SELECT organisation_id, terms_version,
+               accepted_by_user_id, accepted_at
+        FROM organisation_terms_acceptances
+        WHERE organisation_id=1 AND terms_version='2026-12-v1'
+    """).fetchone()
+
+    assert acceptance["accepted_by_user_id"] == 101
+    assert acceptance["accepted_at"] == "2026-12-08T01:00:00Z"
+
+
+def test_v0022_rejects_acceptance_by_user_from_another_tenant(db):
+    _prepare_v0022_database(db)
+
+    db.execute("""
+        INSERT INTO platform_terms_versions
+            (version, terms_text, published_at, is_current)
+        VALUES ('2026-12-v1', 'Published test terms',
+                '2026-12-08T00:00:00Z', 1)
+    """)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("""
+            INSERT INTO organisation_terms_acceptances
+                (organisation_id, terms_version,
+                 accepted_by_user_id, accepted_at)
+            VALUES (1, '2026-12-v1', 202, '2026-12-08T01:00:00Z')
+        """)
+
+
+def _prepare_v0023_database(db):
+    from app.migrations.versions.v0023_subscription_student_entitlement_snapshot import (
+        upgrade,
+    )
+
+    _prepare_v0022_database(db)
+
+    db.execute("""
+        INSERT INTO subscription_plans
+            (id, name, amount, currency, billing_interval,
+             max_students, created_at)
+        VALUES
+            (1, 'Limited Plan', 50000, 'UGX', 'monthly',
+             500, '2026-12-09T00:00:00Z'),
+            (2, 'Unlimited Plan', 100000, 'UGX', 'annual',
+             NULL, '2026-12-09T00:00:00Z')
+    """)
+
+    db.execute("""
+        INSERT INTO subscriptions
+            (id, organisation_id, plan_id, status,
+             created_at, updated_at)
+        VALUES
+            (1, 1, 1, 'active', '2026-12-09T00:00:00Z',
+             '2026-12-09T00:00:00Z'),
+            (2, 2, 2, 'active', '2026-12-09T00:00:00Z',
+             '2026-12-09T00:00:00Z')
+    """)
+
+    upgrade(db)
+
+
+def test_v0023_backfills_limited_and_unlimited_student_entitlements(db):
+    _prepare_v0023_database(db)
+
+    subscriptions = db.execute("""
+        SELECT id, max_students_snapshot
+        FROM subscriptions
+        ORDER BY id
+    """).fetchall()
+
+    assert subscriptions[0]["max_students_snapshot"] == 500
+    assert subscriptions[1]["max_students_snapshot"] is None
+
+
+def test_v0023_rerun_preserves_historical_student_entitlement_snapshots(db):
+    _prepare_v0023_database(db)
+
+    # A later plan edit must not change what an existing subscription bought.
+    db.execute("""
+        UPDATE subscription_plans
+        SET max_students=900
+        WHERE id=1
+    """)
+
+    from app.migrations.versions.v0023_subscription_student_entitlement_snapshot import (
+        upgrade,
+    )
+
+    upgrade(db)
+
+    limited = db.execute("""
+        SELECT max_students_snapshot
+        FROM subscriptions
+        WHERE id=1
+    """).fetchone()
+
+    unlimited = db.execute("""
+        SELECT max_students_snapshot
+        FROM subscriptions
+        WHERE id=2
+    """).fetchone()
+
+    assert limited["max_students_snapshot"] == 500
+    assert unlimited["max_students_snapshot"] is None

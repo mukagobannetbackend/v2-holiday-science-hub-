@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payments & Reconciliation | Holiday Science Hub</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1120;color:#e7edf7;font-family:Inter,Arial,sans-serif}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:250px;background:#111b2c;border-right:1px solid #26344b;padding:25px 16px;flex-shrink:0}
+.brand{font-size:17px;font-weight:800;padding:8px 10px 25px}
+.brand small{display:block;color:#83aee9;font-size:10px;letter-spacing:1.5px;margin-top:7px}
+.navtitle{font-size:10px;color:#71839d;font-weight:800;letter-spacing:1.5px;margin:23px 10px 9px}
+.nav a{display:block;color:#aebbd0;text-decoration:none;padding:11px 12px;border-radius:8px;font-size:13px;margin:3px 0}
+.nav a.active,.nav a:hover{background:#203655;color:#fff}
+.main{flex:1;min-width:0;padding:30px 34px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:25px}
+.eyebrow{color:#83aee9;font-size:10px;font-weight:800;letter-spacing:1.7px}
+h1{font-size:27px;margin:7px 0}
+h2{font-size:16px;margin:0}
+.muted{color:#8e9eb5;font-size:12px}
+.account{font-size:12px;color:#b7c5d9;text-align:right}
+.account a,.link{color:#8fbaff;text-decoration:none}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:13px;margin-bottom:22px}
+.stat,.section{background:#141f32;border:1px solid #293a54;border-radius:13px}
+.stat{padding:17px}
+.stat span{display:block;color:#91a2b9;font-size:11px}
+.stat strong{display:block;font-size:25px;margin-top:8px}
+.section{margin-bottom:22px;overflow:hidden}
+.sectionhead{padding:19px 21px;border-bottom:1px solid #293a54}
+.filters{display:flex;gap:10px;flex-wrap:wrap;padding:16px 20px}
+input,select{background:#0d1728;color:#e7edf7;border:1px solid #354760;border-radius:7px;padding:10px;font-size:12px}
+input{min-width:220px;flex:1}
+button{background:#28558a;color:white;border:0;border-radius:7px;padding:10px 16px;cursor:pointer}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;min-width:1050px}
+th,td{padding:13px 14px;border-bottom:1px solid #25344a;font-size:12px;white-space:nowrap}
+th{color:#8194af;font-weight:700}
+td{color:#d2dceb}
+.status{display:inline-block;padding:5px 9px;border-radius:20px;background:#263750;color:#b8d5ff;font-size:11px}
+.status.pending{background:#493d20;color:#f5d58c}
+.status.rejected,.status.failed{background:#492b32;color:#ffb4bd}
+.empty{padding:28px;color:#91a2b9;font-size:13px}
+.pagination{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px 20px}
+.pagination a{color:#8fbaff;text-decoration:none;font-size:12px}
+.note{padding:14px 18px;color:#91a2b9;font-size:12px;line-height:1.6}
+@media(max-width:850px){.stats{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:700px){
+.layout{display:block}.sidebar{width:100%;padding:14px}
+.nav{display:flex;overflow:auto;gap:5px}.navtitle{display:none}
+.nav a{white-space:nowrap}.main{padding:22px 15px}
+.top{align-items:flex-start}.account{max-width:130px}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+  <div class="brand">HOLIDAY SCIENCE HUB<small>PLATFORM CONTROL CENTRE</small></div>
+  <div class="navtitle">OVERVIEW</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_dashboard') }}">Dashboard</a>
+  </nav>
+  <div class="navtitle">PLATFORM MANAGEMENT</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_organisations') }}">Organisations</a>
+    <a href="{{ url_for('platform_subscriptions') }}">Subscriptions & Plans</a>
+    <a class="active" href="{{ url_for('platform_payments') }}">Payments & Reconciliation</a>
+    <a href="{{ url_for('platform_administrators') }}">Administrators</a>
+  </nav>
+  <div class="navtitle">GOVERNANCE</div>
+  <nav class="nav">
+    <a href="{{ url_for('platform_audit') }}">Audit & Activity Logs</a>
+  </nav>
+</aside>
+
+<main class="main">
+  <header class="top">
+    <div>
+      <div class="eyebrow">PLATFORM OPERATIONS / BILLING</div>
+      <h1>Payments & Reconciliation</h1>
+      <div class="muted">Review subscription payments submitted by organisations.</div>
+    </div>
+    <div class="account">
+      {{ admin.full_name }}<br>{{ admin.email }}<br><br>
+      <a href="{{ url_for('platform_dashboard') }}">Back to dashboard</a>
+    </div>
+  </header>
+
+  <section class="stats">
+    {% for key, label in [
+      ('pending', 'Pending'),
+      ('verified', 'Verified'),
+      ('rejected', 'Rejected'),
+      ('failed', 'Failed')
+    ] %}
+    <div class="stat">
+      <span>{{ label }} payments</span>
+      <strong>{{ payment_counts[key] }}</strong>
+    </div>
+    {% endfor %}
+  </section>
+
+  <section class="section">
+    <div class="sectionhead">
+      <h2>Subscription payment register</h2>
+      <div class="muted">{{ total }} matching records</div>
+    </div>
+
+    <form class="filters" method="get" action="{{ url_for('platform_payments') }}">
+      <input type="search" name="q" value="{{ search }}"
+             placeholder="Search organisation, reference or provider">
+      <select name="status">
+        <option value="">All payment statuses</option>
+        {% for value in ['pending', 'verified', 'rejected', 'failed'] %}
+        <option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>
+          {{ value|capitalize }}
+        </option>
+        {% endfor %}
+      </select>
+      <button type="submit">Apply filters</button>
+      <a class="link" href="{{ url_for('platform_payments') }}">Clear</a>
+    </form>
+
+    {% if payments %}
+    <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Organisation</th>
+          <th>Subscription / Plan</th>
+          <th>Amount</th>
+          <th>Method / Provider</th>
+          <th>Payment reference</th>
+          <th>Transaction ID</th>
+          <th>Status</th>
+          <th>Submitted</th>
+          <th>Verified by</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for payment in payments %}
+        <tr>
+          <td>
+            <a class="link" href="{{ url_for('platform_organisation_detail', organisation_id=payment.organisation_id) }}">
+              {{ payment.organisation_name }}
+            </a>
+            <br><span class="muted">{{ payment.organisation_code }}</span>
+          </td>
+          <td>
+            {{ payment.plan_name or '—' }}
+            <br><span class="muted">{{ payment.subscription_status or 'No linked subscription' }}</span>
+          </td>
+          <td>{{ payment.currency }} {{ "{:,.2f}".format(payment.amount|float) }}</td>
+          <td>
+            {{ payment.payment_method }}
+            <br><span class="muted">{{ payment.provider or '—' }}</span>
+          </td>
+          <td>{{ payment.reference or '—' }}</td>
+          <td>{{ payment.provider_transaction_id or '—' }}</td>
+          <td><span class="status {{ payment.status }}">{{ payment.status|capitalize }}</span></td>
+          <td>{{ payment.submitted_at }}</td>
+          <td>
+            {% if payment.verifier_name %}
+              {{ payment.verifier_name }}
+              <br><span class="muted">{{ payment.verifier_email }}</span>
+              <br><span class="muted">{{ payment.verified_at or '' }}</span>
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if payment.status == 'pending'
+                  and payment.subscription_status == 'pending' %}
+              <form method="post"
+                    action="{{ url_for('platform_payment_action', payment_id=payment.id, action='verify') }}"
+                    style="display:inline-block;margin-right:5px">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit">Verify</button>
+              </form>
+              <form method="post"
+                    action="{{ url_for('platform_payment_action', payment_id=payment.id, action='reject') }}"
+                    style="display:inline-block">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" style="background:#71343d">Reject</button>
+              </form>
+            {% else %}
+              <span class="muted">No action available</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% else %}
+      <div class="empty">No subscription payments match these filters.</div>
+    {% endif %}
+
+    <div class="pagination">
+      <span class="muted">Page {{ page }} of {{ total_pages }}</span>
+      <span>
+        {% if page > 1 %}
+          <a href="{{ url_for('platform_payments', q=search, status=status_filter, page=page-1) }}">Previous</a>
+        {% endif %}
+        {% if page < total_pages %}
+          &nbsp;&nbsp;
+          <a href="{{ url_for('platform_payments', q=search, status=status_filter, page=page+1) }}">Next</a>
+        {% endif %}
+      </span>
+    </div>
+    <div class="note">
+      Verify or reject pending organisation subscription payments here.
+      Verification activates only the linked organisation subscription using its saved purchase terms.
+      Tenant student payments are separate and are never changed by these actions.
+    </div>
+  </section>
+</main>
+</div>
+</body>
+</html>

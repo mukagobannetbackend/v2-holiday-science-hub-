@@ -32,6 +32,15 @@ table{width:100%;border-collapse:collapse;text-align:left}
 th,td{padding:14px 18px;border-bottom:1px solid #25344a;font-size:12px}
 th{color:#8194af;font-weight:700}
 td{color:#d2dceb}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.actions form{margin:0}
+.action-btn{border:0;border-radius:6px;padding:8px 10px;color:white;font-size:11px;font-weight:700;cursor:pointer}
+.approve{background:#15803d}
+.reject{background:#b91c1c}
+.suspend{background:#b45309}
+.reactivate{background:#0369a1}
+.action-btn:hover{filter:brightness(1.15)}
+
 .status{display:inline-block;padding:5px 9px;border-radius:20px;background:#263750;color:#b8d5ff;font-size:11px}
 .empty{padding:28px;color:#91a2b9;font-size:13px}
 .modules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;padding:18px}
@@ -40,7 +49,7 @@ td{color:#d2dceb}
 .module p{font-size:11px;color:#91a2b9;line-height:1.5;margin:0}
 @media(max-width:1000px){.grid{grid-template-columns:repeat(2,1fr)}.modules{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:700px){.layout{display:block}.sidebar{width:100%;padding:14px}.nav{display:flex;overflow:auto;gap:5px}.navtitle{display:none}.nav a{white-space:nowrap}.main{padding:22px 15px}.grid{gap:9px}.metric{padding:14px}.metric strong{font-size:23px}.modules{grid-template-columns:1fr}.top{align-items:flex-start}}
-</style>
+.org-link{color:#60a5fa;text-decoration:none;font-weight:600}.org-link:hover{text-decoration:underline}\n</style>
 </head>
 <body>
 <div class="layout">
@@ -53,14 +62,14 @@ td{color:#d2dceb}
   <div class="navtitle">PLATFORM MANAGEMENT</div>
   <nav class="nav">
     <a href="{{ url_for('platform_organisations') }}">Organisations</a>
-    <a href="#subscriptions">Subscriptions & Plans</a>
-    <a href="#payments">Payments & Reconciliation</a>
-    <a href="#administrators">Administrators</a>
+    <a href="{{ url_for('platform_subscriptions') }}">Subscriptions & Plans</a>
+    <a href="{{ url_for('platform_payments') }}">Payments & Reconciliation</a>
+    <a href="{{ url_for('platform_administrators') }}">Administrators</a>
   </nav>
   <div class="navtitle">GOVERNANCE</div>
   <nav class="nav">
     <a href="#security">Security Centre</a>
-    <a href="#audit">Audit & Activity Logs</a>
+    <a href="{{ url_for('platform_audit') }}">Audit & Activity Logs</a>
     <a href="#messaging">Messaging Centre</a>
     <a href="#analytics">Analytics & Reports</a>
     <a href="#settings">Platform Settings</a>
@@ -94,15 +103,41 @@ td{color:#d2dceb}
     <div class="sectionhead"><h2>Recently registered organisations</h2><a href="{{ url_for('platform_organisations') }}">Manage all organisations →</a></div>
     {% if organisations %}
     <table>
-      <thead><tr><th>Organisation</th><th>Code</th><th>Contact email</th><th>Status</th><th>Created</th></tr></thead>
+      <thead><tr><th>Organisation</th><th>Code</th><th>Contact email</th><th>Status</th><th>Created</th><th>Management actions</th></tr></thead>
       <tbody>
       {% for org in organisations %}
       <tr>
-        <td>{{ org.name }}</td>
+        <td><a class="org-link" href="{{ url_for('platform_organisation_detail', organisation_id=org.id) }}">{{ org.name }}</a></td>
         <td>{{ org.code }}</td>
         <td>{{ org.contact_email or '—' }}</td>
         <td><span class="status">{{ org.status }}</span></td>
         <td>{{ org.created_at }}</td>
+        <td>
+          <div class="actions">
+          {% if org.status == 'pending' %}
+            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org.id, action='approve') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="action-btn approve" type="submit">Approve</button>
+            </form>
+            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org.id, action='reject') }}" onsubmit="return confirm('Reject this organisation?')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="action-btn reject" type="submit">Reject</button>
+            </form>
+          {% elif org.status == 'active' %}
+            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org.id, action='suspend') }}" onsubmit="return confirm('Suspending this organisation will affect its access. Continue?')">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="action-btn suspend" type="submit">Suspend</button>
+            </form>
+          {% elif org.status == 'suspended' %}
+            <form method="post" action="{{ url_for('platform_organisation_action', organisation_id=org.id, action='reactivate') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="action-btn reactivate" type="submit">Reactivate</button>
+            </form>
+          {% else %}
+            <span class="muted">No available actions</span>
+          {% endif %}
+          </div>
+        </td>
       </tr>
       {% endfor %}
       </tbody>

@@ -2384,9 +2384,7 @@ def test_organisation_registration_creates_pending_org_and_inactive_owner(client
         'organisation_name': 'Kabale Science Academy',
         'contact_name': 'Test Owner',
         'email': 'owner@example.com',
-        'phone': '0700000000',
-        'password': 'StrongPassword123!',
-        'password_confirmation': 'StrongPassword123!'
+        'phone': '0700000000'
     })
 
     assert response.status_code == 200
@@ -2431,9 +2429,7 @@ def test_new_organisation_owner_cannot_login_before_activation(client):
     response = client.post('/register', data={
         'organisation_name': 'Pending Academy',
         'contact_name': 'Pending Owner',
-        'email': 'pendingowner@example.com',
-        'password': 'StrongPassword123!',
-        'password_confirmation': 'StrongPassword123!'
+        'email': 'pendingowner@example.com'
     })
 
     assert response.status_code == 200
@@ -2447,28 +2443,28 @@ def test_new_organisation_owner_cannot_login_before_activation(client):
     login_response = client.post('/login', data={
         'organisation_code': organisation['code'],
         'email': 'pendingowner@example.com',
-        'password': 'StrongPassword123!'
+        'password': 'AnyPassword123!'
     }, follow_redirects=True)
 
     assert b'Sign-in failed' in login_response.data
 
 
-def test_registration_password_mismatch_creates_no_organisation(client, app):
+def test_registration_rejects_invalid_email_without_creating_organisation(
+    client, app
+):
     response = client.post('/register', data={
-        'organisation_name': 'Mismatch Academy',
+        'organisation_name': 'Invalid Email Academy',
         'contact_name': 'Test Owner',
-        'email': 'mismatch@example.com',
-        'password': 'StrongPassword123!',
-        'password_confirmation': 'DifferentPassword123!'
+        'email': 'not-an-email'
     })
 
     assert response.status_code == 200
-    assert b'password confirmation does not match' in response.data
+    assert b'valid email address' in response.data
 
     with app.app_context():
         count = get_db().execute(
-            "SELECT COUNT(*) FROM organisations WHERE contact_email=?",
-            ('mismatch@example.com',)
+            "SELECT COUNT(*) FROM organisations WHERE name=?",
+            ('Invalid Email Academy',)
         ).fetchone()[0]
 
     assert count == 0
@@ -2477,9 +2473,7 @@ def test_registration_password_mismatch_creates_no_organisation(client, app):
 def test_same_email_can_register_separate_organisations(client, app):
     registration_data = {
         'contact_name': 'Shared Email Owner',
-        'email': 'shared@example.com',
-        'password': 'StrongPassword123!',
-        'password_confirmation': 'StrongPassword123!'
+        'email': 'shared@example.com'
     }
 
     first = client.post('/register', data={
@@ -2528,9 +2522,7 @@ def test_registration_does_not_change_existing_holiday_science_tenant(client, ap
     response = client.post('/register', data={
         'organisation_name': 'Another Independent School',
         'contact_name': 'New Owner',
-        'email': 'newowner@example.com',
-        'password': 'StrongPassword123!',
-        'password_confirmation': 'StrongPassword123!'
+        'email': 'newowner@example.com'
     })
 
     assert response.status_code == 200
@@ -2620,3 +2612,331 @@ def test_subscription_plan_seeder_is_idempotent(app):
             "SELECT COUNT(*) AS total FROM subscription_plans"
         ).fetchone()["total"]
         assert total == 6
+
+
+def test_organisation_billing_is_admin_only(client):
+    # Anonymous visitors must authenticate first.
+    response = client.get('/billing')
+    assert response.status_code in (302, 401, 403)
+
+    # Teachers and students must not access organisation billing.
+    login(client, 'teacher@holidayhub.local', 'Teacher@123')
+    assert client.get('/billing').status_code == 403
+
+    client.get('/logout')
+    login(client, 'student@holidayhub.local', 'Student@123')
+    assert client.get('/billing').status_code == 403
+
+    # The organisation administrator can view the billing page.
+    client.get('/logout')
+    login(client, 'admin@holidayhub.local', 'Admin@123')
+    response = client.get('/billing')
+
+    assert response.status_code == 200
+    assert b'Subscription & Billing' in response.data
+    assert b'Available subscription plans' in response.data
+    assert b'Subscription payment history' in response.data
+
+
+def test_organisation_billing_page_is_read_only(client, app):
+    login(client, 'admin@holidayhub.local', 'Admin@123')
+
+    with app.app_context():
+        db = get_db()
+        before_subscriptions = db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0]
+        before_subscription_payments = db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0]
+        before_student_payments = db.execute(
+            "SELECT COUNT(*) FROM payments"
+        ).fetchone()[0]
+
+    response = client.get('/billing')
+    assert response.status_code == 200
+
+    with app.app_context():
+        db = get_db()
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0] == before_subscriptions
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0] == before_subscription_payments
+        assert db.execute(
+            "SELECT COUNT(*) FROM payments"
+        ).fetchone()[0] == before_student_payments
+
+
+def test_organisation_billing_hides_other_tenant_subscriptions_and_payments(
+    client, app
+):
+    with app.app_context():
+        db = get_db()
+
+        db.execute(
+            """
+            INSERT INTO organisations
+                (name, code, status, contact_name, contact_email, created_at)
+            VALUES (?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                "Private Billing Test Academy",
+                "PRIVATEBILLING",
+                "Private Contact",
+                "private-billing@example.com",
+                now(),
+            ),
+        )
+        other_org_id = db.execute(
+            "SELECT id FROM organisations WHERE code=?",
+            ("PRIVATEBILLING",),
+        ).fetchone()["id"]
+
+        plan = db.execute(
+            "SELECT id FROM subscription_plans WHERE is_active=1 LIMIT 1"
+        ).fetchone()
+        assert plan is not None
+
+        subscription_cursor = db.execute(
+            """
+            INSERT INTO subscriptions
+                (organisation_id, plan_id, status, created_at, updated_at,
+                 plan_name_snapshot, amount_snapshot, currency_snapshot,
+                 billing_interval_snapshot, discount_amount_snapshot,
+                 final_amount_snapshot)
+            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                other_org_id,
+                plan["id"],
+                now(),
+                now(),
+                "PRIVATE TENANT SUBSCRIPTION MARKER",
+                999999,
+                "UGX",
+                "annual",
+                0,
+                999999,
+            ),
+        )
+        subscription_id = subscription_cursor.lastrowid
+
+        db.execute(
+            """
+            INSERT INTO subscription_payments
+                (organisation_id, subscription_id, amount, currency,
+                 payment_method, provider, reference, status, submitted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                other_org_id,
+                subscription_id,
+                999999,
+                "UGX",
+                "manual",
+                "test",
+                "PRIVATE-TENANT-PAYMENT-MARKER",
+                now(),
+            ),
+        )
+        db.commit()
+
+    login(client, "admin@holidayhub.local", "Admin@123")
+    response = client.get("/billing")
+
+    assert response.status_code == 200
+    assert b"PRIVATE TENANT SUBSCRIPTION MARKER" not in response.data
+    assert b"PRIVATE-TENANT-PAYMENT-MARKER" not in response.data
+    assert b"Private Billing Test Academy" not in response.data
+
+
+def test_tenant_subscription_submission_uses_server_plan_price_and_snapshots(
+    client, app
+):
+    login(client, "admin@holidayhub.local", "Admin@123")
+
+    with app.app_context():
+        db = get_db()
+        plan = db.execute("""
+            SELECT id, name, amount, currency, billing_interval
+            FROM subscription_plans
+            WHERE is_active = 1
+            ORDER BY id
+            LIMIT 1
+        """).fetchone()
+        assert plan is not None
+
+        organisation_id = db.execute(
+            "SELECT organisation_id FROM users WHERE email=?",
+            ("admin@holidayhub.local",),
+        ).fetchone()["organisation_id"]
+
+        student_payments_before = db.execute(
+            "SELECT COUNT(*) FROM payments"
+        ).fetchone()[0]
+
+    response = client.post("/billing/subscribe", data={
+        "plan_id": str(plan["id"]),
+        "provider": "MTN Mobile Money",
+        "reference": "TENANT-SUBMISSION-TEST-001",
+        "amount": "1",
+        "currency": "USD",
+    })
+
+    assert response.status_code == 302
+    assert response.location.endswith("/billing")
+
+    with app.app_context():
+        db = get_db()
+        subscription = db.execute("""
+            SELECT *
+            FROM subscriptions
+            WHERE organisation_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+        """, (organisation_id,)).fetchone()
+
+        assert subscription is not None
+        assert subscription["status"] == "pending"
+        assert subscription["plan_name_snapshot"] == plan["name"]
+        assert float(subscription["amount_snapshot"]) == float(plan["amount"])
+        assert subscription["currency_snapshot"] == plan["currency"]
+        assert subscription["billing_interval_snapshot"] == plan["billing_interval"]
+        assert float(subscription["discount_amount_snapshot"]) == 0
+        assert float(subscription["final_amount_snapshot"]) == float(plan["amount"])
+        assert subscription["starts_at"] is None
+        assert subscription["ends_at"] is None
+
+        payment = db.execute("""
+            SELECT *
+            FROM subscription_payments
+            WHERE reference = ?
+        """, ("TENANT-SUBMISSION-TEST-001",)).fetchone()
+
+        assert payment is not None
+        assert payment["organisation_id"] == organisation_id
+        assert payment["subscription_id"] == subscription["id"]
+        assert float(payment["amount"]) == float(plan["amount"])
+        assert payment["currency"] == plan["currency"]
+        assert payment["provider"] == "MTN Mobile Money"
+        assert payment["status"] == "pending"
+
+        assert db.execute(
+            "SELECT COUNT(*) FROM payments"
+        ).fetchone()[0] == student_payments_before
+
+        assert db.execute("""
+            SELECT COUNT(*) FROM audit_logs
+            WHERE action = 'subscription_payment_submitted'
+              AND organisation_id = ?
+        """, (organisation_id,)).fetchone()[0] == 1
+
+
+def test_tenant_subscription_submission_rejects_inactive_plan(client, app):
+    login(client, "admin@holidayhub.local", "Admin@123")
+
+    with app.app_context():
+        db = get_db()
+        plan = db.execute(
+            "SELECT id FROM subscription_plans WHERE is_active=1 LIMIT 1"
+        ).fetchone()
+        assert plan is not None
+        db.execute(
+            "UPDATE subscription_plans SET is_active=0 WHERE id=?",
+            (plan["id"],),
+        )
+        db.commit()
+
+        before_subscriptions = db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0]
+        before_payments = db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0]
+
+    response = client.post("/billing/subscribe", data={
+        "plan_id": str(plan["id"]),
+        "provider": "Test provider",
+        "reference": "INACTIVE-PLAN-TEST-001",
+    })
+
+    assert response.status_code == 302
+
+    with app.app_context():
+        db = get_db()
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0] == before_subscriptions
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0] == before_payments
+
+
+def test_tenant_subscription_submission_rejects_duplicate_reference(
+    client, app
+):
+    login(client, "admin@holidayhub.local", "Admin@123")
+
+    with app.app_context():
+        plan = get_db().execute(
+            "SELECT id FROM subscription_plans WHERE is_active=1 LIMIT 1"
+        ).fetchone()
+        assert plan is not None
+
+    data = {
+        "plan_id": str(plan["id"]),
+        "provider": "Test provider",
+        "reference": "DUPLICATE-SUBSCRIPTION-REFERENCE",
+    }
+
+    first = client.post("/billing/subscribe", data=data)
+    assert first.status_code == 302
+
+    with app.app_context():
+        db = get_db()
+        before_subscriptions = db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0]
+        before_payments = db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0]
+
+    second = client.post("/billing/subscribe", data=data)
+    assert second.status_code == 302
+
+    with app.app_context():
+        db = get_db()
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscriptions"
+        ).fetchone()[0] == before_subscriptions
+        assert db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0] == before_payments
+
+
+def test_non_admin_cannot_submit_subscription_payment(client, app):
+    login(client, "teacher@holidayhub.local", "Teacher@123")
+
+    with app.app_context():
+        db = get_db()
+        before = db.execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0]
+        plan = db.execute(
+            "SELECT id FROM subscription_plans WHERE is_active=1 LIMIT 1"
+        ).fetchone()
+
+    response = client.post("/billing/subscribe", data={
+        "plan_id": str(plan["id"]),
+        "provider": "Test provider",
+        "reference": "TEACHER-SUBMISSION-TEST",
+    })
+
+    assert response.status_code == 403
+
+    with app.app_context():
+        assert get_db().execute(
+            "SELECT COUNT(*) FROM subscription_payments"
+        ).fetchone()[0] == before

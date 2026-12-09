@@ -1,17 +1,37 @@
 from __future__ import annotations
-import csv, io, json, os, re, secrets, mimetypes
+import csv, io, json, os, re, secrets, mimetypes, hashlib
 import html, zipfile, subprocess, tempfile, urllib.request
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, send_file, jsonify
+from urllib.parse import urlsplit
+from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, send_file, jsonify, current_app
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.utils import secure_filename
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash
+from cryptography.fernet import Fernet
 import cloudinary
 import cloudinary.uploader
 import cloudinary.utils
 from .db import init_db, close_db, get_db, row, rows, now, audit
 from .auth import current_user, login_user, logout_user, login, role_required, student_required, staff_required, admin_required, assigned_student, set_password, current_platform_admin, platform_login, platform_logout, platform_admin_required, set_platform_admin_password
+from .auth import complete_platform_login
+from .auth import (
+    platform_auth_is_locked,
+    record_platform_auth_failure,
+    clear_platform_auth_failures,
+    owner_invitation_is_locked,
+    record_owner_invitation_failure,
+    clear_owner_invitation_failures,
+)
+from .platform_mfa import (
+    start_mfa_setup,
+    activate_mfa,
+    verify_platform_totp,
+    verify_platform_recovery_code,
+)
+
 
 ALLOWED_UPLOADS={'pdf','png','jpg','jpeg','docx','pptx','ppt'}
 def create_app(test_config=None):
@@ -25,6 +45,8 @@ def create_app(test_config=None):
     app.config.from_mapping(
         APP_ENV=os.getenv('APP_ENV', 'development').strip().lower(),
         SECRET_KEY=os.getenv('FLASK_SECRET_KEY') or 'dev-only-change-me',
+        MFA_ENCRYPTION_KEY=os.getenv('MFA_ENCRYPTION_KEY'),
+        PUBLIC_BASE_URL=os.getenv('HSH_PUBLIC_BASE_URL', '').rstrip('/'),
         DATABASE_URL=database_url,
         DATABASE_PATH=os.getenv(
             'HUB_DATABASE_PATH',
@@ -49,7 +71,16 @@ def create_app(test_config=None):
         app.config.update(test_config)
 
     production_mode = app.config.get('APP_ENV') == 'production'
-    if production_mode and not app.config.get('TESTING'):
+    if production_mode:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=0,
+            x_proto=1,
+            x_host=0,
+            x_port=0,
+            x_prefix=0,
+        )
+    if production_mode:
         secret_key = app.config.get('SECRET_KEY')
         if (
             not isinstance(secret_key, str)
@@ -60,6 +91,16 @@ def create_app(test_config=None):
                 'Production requires FLASK_SECRET_KEY with at least '
                 '32 bytes of secret material.'
             )
+
+        mfa_key = app.config.get('MFA_ENCRYPTION_KEY')
+        try:
+            if not isinstance(mfa_key, str):
+                raise ValueError()
+            Fernet(mfa_key.encode('utf-8'))
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                'Production requires a valid MFA_ENCRYPTION_KEY.'
+            ) from None
 
     app.config['SESSION_COOKIE_SECURE'] = production_mode
     app.config['SESSION_COOKIE_HTTPONLY'] = True
@@ -72,6 +113,41 @@ def create_app(test_config=None):
 
     csrf = CSRFProtect()
     csrf.init_app(app)
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault(
+            'X-Content-Type-Options', 'nosniff'
+        )
+        response.headers.setdefault(
+            'X-Frame-Options', 'DENY'
+        )
+        if request.path.startswith('/setup-owner'):
+            response.headers['Referrer-Policy'] = 'no-referrer'
+        else:
+            response.headers.setdefault(
+                'Referrer-Policy',
+                'strict-origin-when-cross-origin'
+            )
+
+        # Platform pages can contain authentication and recovery secrets.
+        # Prevent browsers and intermediary caches from storing these responses.
+        if (
+            request.path.startswith('/platform/')
+            or request.path.startswith('/setup-owner')
+        ):
+            response.headers['Cache-Control'] = 'no-store'
+            response.headers['Pragma'] = 'no-cache'
+            response.headers['Expires'] = '0'
+
+        if production_mode:
+            response.headers.setdefault(
+                'Strict-Transport-Security',
+                'max-age=31536000'
+            )
+
+        return response
+
     cloudinary.config(
         cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
         api_key=os.getenv("CLOUDINARY_API_KEY"),
@@ -124,6 +200,43 @@ def create_app(test_config=None):
           })
     @app.get('/manus-routes.json')
     def route_manifest(): return jsonify({'routes':[{'path':'/','title':'Holiday Coaching Hub'},{'path':'/login','title':'Sign in'},{'path':'/dashboard','title':'Dashboard'},{'path':'/library','title':'Library'},{'path':'/timetable','title':'Timetable'},{'path':'/tests','title':'Assessments'},{'path':'/videos','title':'Video lessons'}]})
+    def pending_platform_admin():
+        """Return a valid, short-lived password-authenticated admin."""
+        import time
+
+        admin_id = session.get("pending_platform_admin_id")
+        started_at = session.get("pending_platform_login_at")
+        current_time = int(time.time())
+
+        if (
+            not admin_id
+            or not isinstance(started_at, int)
+            or current_time < started_at
+            or current_time - started_at > 300
+        ):
+            session.pop("pending_platform_admin_id", None)
+            session.pop("pending_platform_login_at", None)
+            session.pop("pending_platform_mfa_verified_at", None)
+            return None
+
+        admin = row(
+            """
+            SELECT id, full_name, email, is_active,
+                   must_change_password, mfa_enabled
+            FROM platform_admins
+            WHERE id = ? AND is_active = 1
+            """,
+            (admin_id,)
+        )
+
+        if not admin:
+            session.pop("pending_platform_admin_id", None)
+            session.pop("pending_platform_login_at", None)
+            session.pop("pending_platform_mfa_verified_at", None)
+            return None
+
+        return admin
+
     @app.route('/platform/login', methods=['GET', 'POST'])
     def platform_login_view():
         if request.method == 'POST':
@@ -133,13 +246,134 @@ def create_app(test_config=None):
             )
             if admin:
                 destination = (
-                    'platform_change_password_view'
-                    if admin['must_change_password']
-                    else 'platform_dashboard'
+                    'platform_mfa_verify_view'
+                    if admin['mfa_enabled']
+                    else 'platform_mfa_setup_view'
                 )
                 return redirect(url_for(destination))
+
             flash('Platform sign-in failed. Check your credentials.', 'error')
+
         return render_template('platform_login.html')
+
+    @app.route('/platform/mfa/setup', methods=['GET', 'POST'])
+    def platform_mfa_setup_view():
+        admin = pending_platform_admin()
+        if not admin:
+            flash('Your pending sign-in expired. Please sign in again.', 'error')
+            return redirect(url_for('platform_login_view'))
+
+        if admin['mfa_enabled']:
+            return redirect(url_for('platform_mfa_verify_view'))
+
+        if request.method == 'POST':
+            identity = str(admin['id'])
+
+            if platform_auth_is_locked('mfa_enrollment', identity):
+                flash(
+                    'Too many invalid authenticator codes. Please try again later.',
+                    'error'
+                )
+                return redirect(url_for('platform_mfa_setup_view'))
+
+            recovery_codes = activate_mfa(
+                admin['id'],
+                request.form.get('code', '').strip()
+            )
+
+            if not recovery_codes:
+                record_platform_auth_failure('mfa_enrollment', identity)
+                flash(
+                    'The authenticator code was invalid or expired. '
+                    'Please scan the current QR code and try again.',
+                    'error'
+                )
+                return redirect(url_for('platform_mfa_setup_view'))
+
+            clear_platform_auth_failures('mfa_enrollment', identity)
+
+            import time
+            session['pending_platform_mfa_verified_at'] = int(time.time())
+
+            completed_admin = complete_platform_login(admin['id'])
+            if not completed_admin:
+                flash('Sign-in could not be completed. Please sign in again.', 'error')
+                return redirect(url_for('platform_login_view'))
+
+            next_endpoint = (
+                'platform_change_password_view'
+                if completed_admin['must_change_password']
+                else 'platform_dashboard'
+            )
+
+            return render_template(
+                'platform_mfa_recovery_codes.html',
+                recovery_codes=recovery_codes,
+                next_endpoint=next_endpoint
+            )
+
+        setup = start_mfa_setup(admin['id'])
+        return render_template(
+            'platform_mfa_setup.html',
+            setup=setup,
+            admin=admin
+        )
+
+
+    @app.route('/platform/mfa/verify', methods=['GET', 'POST'])
+    def platform_mfa_verify_view():
+        admin = pending_platform_admin()
+        if not admin:
+            flash('Your pending sign-in expired. Please sign in again.', 'error')
+            return redirect(url_for('platform_login_view'))
+
+        if not admin['mfa_enabled']:
+            return redirect(url_for('platform_mfa_setup_view'))
+
+        if request.method == 'POST':
+            identity = str(admin['id'])
+
+            if platform_auth_is_locked('mfa', identity):
+                flash(
+                    'Too many invalid authenticator or recovery codes. '
+                    'Please try again later.',
+                    'error'
+                )
+                return redirect(url_for('platform_mfa_verify_view'))
+
+            code = request.form.get('code', '').strip()
+
+            verified = verify_platform_totp(admin['id'], code)
+            if not verified:
+                verified = verify_platform_recovery_code(admin['id'], code)
+
+            if not verified:
+                record_platform_auth_failure('mfa', identity)
+                flash(
+                    'The authenticator or recovery code was invalid or already used.',
+                    'error'
+                )
+                return redirect(url_for('platform_mfa_verify_view'))
+
+            clear_platform_auth_failures('mfa', identity)
+
+            import time
+            session['pending_platform_mfa_verified_at'] = int(time.time())
+
+            completed_admin = complete_platform_login(admin['id'])
+            if not completed_admin:
+                flash('Sign-in could not be completed. Please sign in again.', 'error')
+                return redirect(url_for('platform_login_view'))
+
+            destination = (
+                'platform_change_password_view'
+                if completed_admin['must_change_password']
+                else 'platform_dashboard'
+            )
+            return redirect(url_for(destination))
+
+        return render_template('platform_mfa_verify.html', admin=admin)
+
 
     @app.route('/platform/change-password', methods=['GET', 'POST'])
     def platform_change_password_view():
@@ -189,6 +423,543 @@ def create_app(test_config=None):
             organisations=organisations
         )
 
+    @app.post('/platform/subscription-plans/<int:plan_id>/edit')
+    @platform_admin_required
+    def platform_subscription_plan_edit(plan_id):
+        db = get_db()
+        plan = db.execute(
+            "SELECT * FROM subscription_plans WHERE id = ?",
+            (plan_id,)
+        ).fetchone()
+
+        if not plan:
+            abort(404)
+
+        name = (request.form.get('name') or '').strip()
+        description = (request.form.get('description') or '').strip()
+        amount_text = (request.form.get('amount') or '').strip()
+        currency = (request.form.get('currency') or '').strip().upper()
+        billing_interval = (
+            request.form.get('billing_interval') or ''
+        ).strip().lower()
+
+        if not name or len(name) > 120:
+            flash('Plan name is required and must be 120 characters or fewer.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        if len(description) > 1000:
+            flash('Plan description must be 1,000 characters or fewer.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        try:
+            amount = Decimal(amount_text)
+            if not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999.99'):
+                raise InvalidOperation()
+            amount = amount.quantize(Decimal('0.01'))
+        except (InvalidOperation, ValueError):
+            flash('Enter a valid plan price greater than zero.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        if not re.fullmatch(r'[A-Z]{3}', currency):
+            flash('Currency must be a three-letter code, such as UGX.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        if billing_interval not in ('monthly', 'quarterly', 'annual'):
+            flash('Choose a valid billing interval.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        def optional_limit(field_name):
+            raw = (request.form.get(field_name) or '').strip()
+            if not raw:
+                return None
+            value = int(raw)
+            if value < 1 or value > 2147483647:
+                raise ValueError()
+            return value
+
+        try:
+            max_students = optional_limit('max_students')
+            max_staff = optional_limit('max_staff')
+            storage_limit_mb = optional_limit('storage_limit_mb')
+        except ValueError:
+            flash('Limits must be blank or positive whole numbers.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        is_active = 1 if request.form.get('is_active') == '1' else 0
+
+        duplicate = db.execute(
+            "SELECT id FROM subscription_plans WHERE name = ? AND id <> ?",
+            (name, plan_id)
+        ).fetchone()
+        if duplicate:
+            flash('Another plan already uses that name.', 'error')
+            return redirect(url_for('platform_subscriptions'))
+
+        actor = current_platform_admin()
+        if not actor:
+            abort(403)
+
+        before = {
+            'name': plan['name'],
+            'description': plan['description'],
+            'amount': str(plan['amount']),
+            'currency': plan['currency'],
+            'billing_interval': plan['billing_interval'],
+            'max_students': plan['max_students'],
+            'max_staff': plan['max_staff'],
+            'storage_limit_mb': plan['storage_limit_mb'],
+            'is_active': plan['is_active'],
+        }
+        after = {
+            'name': name,
+            'description': description,
+            'amount': format(amount, '.2f'),
+            'currency': currency,
+            'billing_interval': billing_interval,
+            'max_students': max_students,
+            'max_staff': max_staff,
+            'storage_limit_mb': storage_limit_mb,
+            'is_active': is_active,
+        }
+
+        try:
+            db.execute("""
+                UPDATE subscription_plans
+                SET name = ?, description = ?, amount = ?, currency = ?,
+                    billing_interval = ?, max_students = ?, max_staff = ?,
+                    storage_limit_mb = ?, is_active = ?
+                WHERE id = ?
+            """, (
+                name, description, format(amount, '.2f'), currency,
+                billing_interval, max_students, max_staff,
+                storage_limit_mb, is_active, plan_id
+            ))
+
+            db.execute("""
+                INSERT INTO platform_audit_logs
+                    (actor_admin_id, action, target_type, target_id,
+                     details, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                actor['id'],
+                'subscription_plan_updated',
+                'subscription_plan',
+                str(plan_id),
+                json.dumps(
+                    {'before': before, 'after': after},
+                    sort_keys=True,
+                    default=str
+                ),
+                now()
+            ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            duplicate = db.execute(
+                "SELECT id FROM subscription_plans WHERE name = ? AND id <> ?",
+                (name, plan_id)
+            ).fetchone()
+            if duplicate:
+                flash('Another plan already uses that name.', 'error')
+                return redirect(url_for('platform_subscriptions'))
+            raise
+
+        flash('Subscription plan updated successfully.', 'success')
+        return redirect(url_for('platform_subscriptions'))
+
+
+    @app.get('/platform/subscriptions')
+    @platform_admin_required
+    def platform_subscriptions():
+        plans = rows("""
+            SELECT id, name, description, amount, currency,
+                   billing_interval, max_students, max_staff,
+                   storage_limit_mb, is_active, created_at
+            FROM subscription_plans
+            ORDER BY name
+        """)
+
+        subscriptions = rows("""
+            SELECT
+                o.id AS organisation_id,
+                o.name AS organisation_name,
+                o.code AS organisation_code,
+                o.status AS organisation_status,
+                s.id AS subscription_id,
+                s.status AS subscription_status,
+                s.starts_at,
+                s.ends_at,
+                s.grace_ends_at,
+                s.created_at AS subscription_created_at,
+                COALESCE(s.plan_name_snapshot, p.name) AS plan_name,
+                COALESCE(s.amount_snapshot, p.amount) AS agreed_amount,
+                COALESCE(s.currency_snapshot, p.currency) AS agreed_currency,
+                COALESCE(
+                    s.billing_interval_snapshot,
+                    p.billing_interval
+                ) AS agreed_billing_interval,
+                s.discount_amount_snapshot,
+                s.final_amount_snapshot
+            FROM organisations o
+            LEFT JOIN subscriptions s
+                ON s.organisation_id = o.id
+            LEFT JOIN subscription_plans p
+                ON p.id = s.plan_id
+            ORDER BY o.name, s.created_at DESC, s.id DESC
+        """)
+
+        return render_template(
+            'platform_subscriptions.html',
+            admin=current_platform_admin(),
+            plans=plans,
+            subscriptions=subscriptions
+        )
+
+
+    @app.get('/platform/payments')
+    @platform_admin_required
+    def platform_payments():
+        allowed_statuses = {'pending', 'verified', 'rejected', 'failed'}
+        status_filter = (request.args.get('status') or '').strip().lower()
+        if status_filter not in allowed_statuses:
+            status_filter = ''
+
+        search = (request.args.get('q') or '').strip()[:100]
+
+        try:
+            page = max(1, int(request.args.get('page', '1')))
+        except (TypeError, ValueError):
+            page = 1
+
+        per_page = 50
+        conditions = []
+        params = []
+
+        if status_filter:
+            conditions.append("sp.status = ?")
+            params.append(status_filter)
+
+        if search:
+            pattern = f"%{search}%"
+            conditions.append("""
+                (
+                    o.name LIKE ? OR o.code LIKE ?
+                    OR sp.reference LIKE ?
+                    OR sp.provider_transaction_id LIKE ?
+                    OR sp.provider LIKE ?
+                )
+            """)
+            params.extend([pattern] * 5)
+
+        where_clause = (
+            "WHERE " + " AND ".join(conditions)
+            if conditions else ""
+        )
+
+        total = row(f"""
+            SELECT COUNT(*) AS total
+            FROM subscription_payments sp
+            JOIN organisations o ON o.id = sp.organisation_id
+            {where_clause}
+        """, tuple(params))['total']
+
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, total_pages)
+        offset = (page - 1) * per_page
+
+        payments = rows(f"""
+            SELECT
+                sp.id,
+                sp.organisation_id,
+                sp.subscription_id,
+                sp.amount,
+                sp.currency,
+                sp.payment_method,
+                sp.provider,
+                sp.reference,
+                sp.provider_transaction_id,
+                sp.status,
+                sp.submitted_at,
+                sp.verified_at,
+                o.name AS organisation_name,
+                o.code AS organisation_code,
+                s.status AS subscription_status,
+                COALESCE(s.plan_name_snapshot, p.name) AS plan_name,
+                a.full_name AS verifier_name,
+                a.email AS verifier_email
+            FROM subscription_payments sp
+            JOIN organisations o
+                ON o.id = sp.organisation_id
+            LEFT JOIN subscriptions s
+                ON s.id = sp.subscription_id
+               AND s.organisation_id = sp.organisation_id
+            LEFT JOIN subscription_plans p
+                ON p.id = s.plan_id
+            LEFT JOIN platform_admins a
+                ON a.id = sp.verified_by
+            {where_clause}
+            ORDER BY sp.submitted_at DESC, sp.id DESC
+            LIMIT ? OFFSET ?
+        """, tuple(params) + (per_page, offset))
+
+        payment_counts = {}
+        for payment_status in allowed_statuses:
+            payment_counts[payment_status] = row("""
+                SELECT COUNT(*) AS total
+                FROM subscription_payments
+                WHERE status = ?
+            """, (payment_status,))['total']
+
+        return render_template(
+            'platform_payments.html',
+            admin=current_platform_admin(),
+            payments=payments,
+            payment_counts=payment_counts,
+            status_filter=status_filter,
+            search=search,
+            page=page,
+            total_pages=total_pages,
+            total=total
+        )
+
+    @app.post('/platform/payments/<int:payment_id>/<action>')
+    @platform_admin_required
+    def platform_payment_action(payment_id, action):
+        if action not in ('verify', 'reject'):
+            abort(400)
+
+        actor = current_platform_admin()
+        if not actor:
+            abort(403)
+
+        db = get_db()
+        timestamp = now()
+
+        payment = row("""
+            SELECT
+                sp.id, sp.organisation_id, sp.subscription_id,
+                sp.amount, sp.currency, sp.reference, sp.provider,
+                sp.status AS payment_status,
+                s.status AS subscription_status,
+                s.billing_interval_snapshot,
+                p.billing_interval AS current_plan_interval,
+                s.plan_name_snapshot,
+                o.name AS organisation_name
+            FROM subscription_payments sp
+            JOIN subscriptions s
+              ON s.id = sp.subscription_id
+             AND s.organisation_id = sp.organisation_id
+            JOIN organisations o ON o.id = sp.organisation_id
+            LEFT JOIN subscription_plans p ON p.id = s.plan_id
+            WHERE sp.id = ?
+        """, (payment_id,))
+
+        if not payment:
+            abort(404)
+
+        if (
+            payment['payment_status'] != 'pending'
+            or payment['subscription_status'] != 'pending'
+        ):
+            flash(
+                'No action was taken. This payment or its subscription '
+                'is no longer pending.',
+                'error',
+            )
+            return redirect(url_for('platform_payments'))
+
+        try:
+            if action == 'reject':
+                payment_update = db.execute("""
+                    UPDATE subscription_payments
+                    SET status = 'rejected'
+                    WHERE id = ? AND organisation_id = ?
+                      AND status = 'pending'
+                """, (payment_id, payment['organisation_id']))
+
+                if payment_update.rowcount != 1:
+                    raise RuntimeError("Payment status changed during rejection.")
+
+                subscription_update = db.execute("""
+                    UPDATE subscriptions
+                    SET status = 'cancelled', updated_at = ?
+                    WHERE id = ? AND organisation_id = ?
+                      AND status = 'pending'
+                """, (
+                    timestamp,
+                    payment['subscription_id'],
+                    payment['organisation_id'],
+                ))
+
+                if subscription_update.rowcount != 1:
+                    raise RuntimeError(
+                        "Subscription status changed during rejection."
+                    )
+
+                audit_details = {
+                    'organisation': payment['organisation_name'],
+                    'reference': payment['reference'],
+                    'amount': str(payment['amount']),
+                    'currency': payment['currency'],
+                    'decision': 'rejected',
+                }
+                db.execute("""
+                    INSERT INTO platform_audit_logs
+                        (actor_admin_id, action, target_type,
+                         target_id, details, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    actor['id'],
+                    'subscription_payment_rejected',
+                    'subscription_payment',
+                    str(payment_id),
+                    json.dumps(audit_details, sort_keys=True),
+                    timestamp,
+                ))
+                db.commit()
+                flash('Payment rejected. Its pending subscription was cancelled.', 'success')
+                return redirect(url_for('platform_payments'))
+
+            interval = (
+                payment['billing_interval_snapshot']
+                or payment['current_plan_interval']
+            )
+            months_by_interval = {
+                'monthly': 1,
+                'quarterly': 3,
+                'annual': 12,
+            }
+            if interval not in months_by_interval:
+                raise ValueError("The saved subscription billing interval is invalid.")
+
+            setting = row("""
+                SELECT setting_value
+                FROM platform_settings
+                WHERE setting_key = 'grace_period_days'
+            """)
+            grace_days = int(setting['setting_value']) if setting else 7
+            if not 0 <= grace_days <= 365:
+                raise ValueError("The configured grace period is outside 0–365 days.")
+
+            current_time = datetime.fromisoformat(
+                timestamp.replace('Z', '+00:00')
+            ).astimezone(timezone.utc)
+            start_time = current_time
+
+            # A renewal starts after the current active paid period.
+            current_subscription = row("""
+                SELECT ends_at
+                FROM subscriptions
+                WHERE organisation_id = ?
+                  AND status = 'active'
+                  AND ends_at IS NOT NULL
+                ORDER BY ends_at DESC, id DESC
+                LIMIT 1
+            """, (payment['organisation_id'],))
+
+            if current_subscription and current_subscription['ends_at']:
+                existing_end = datetime.fromisoformat(
+                    current_subscription['ends_at'].replace('Z', '+00:00')
+                )
+                # Older subscription records may contain date-only or
+                # timezone-naive values. Treat those as UTC explicitly.
+                if existing_end.tzinfo is None:
+                    existing_end = existing_end.replace(tzinfo=timezone.utc)
+                else:
+                    existing_end = existing_end.astimezone(timezone.utc)
+                if existing_end > start_time:
+                    start_time = existing_end
+
+            months = months_by_interval[interval]
+            month_index = start_time.month - 1 + months
+            target_year = start_time.year + month_index // 12
+            target_month = month_index % 12 + 1
+
+            import calendar
+            target_day = min(
+                start_time.day,
+                calendar.monthrange(target_year, target_month)[1],
+            )
+            end_time = start_time.replace(
+                year=target_year,
+                month=target_month,
+                day=target_day,
+            )
+            grace_end_time = end_time + timedelta(days=grace_days)
+
+            starts_at = start_time.isoformat().replace('+00:00', 'Z')
+            ends_at = end_time.isoformat().replace('+00:00', 'Z')
+            grace_ends_at = grace_end_time.isoformat().replace('+00:00', 'Z')
+
+            payment_update = db.execute("""
+                UPDATE subscription_payments
+                SET status = 'verified',
+                    verified_by = ?,
+                    verified_at = ?
+                WHERE id = ? AND organisation_id = ?
+                  AND status = 'pending'
+            """, (
+                actor['id'], timestamp, payment_id,
+                payment['organisation_id'],
+            ))
+            if payment_update.rowcount != 1:
+                raise RuntimeError("Payment status changed during verification.")
+
+            subscription_update = db.execute("""
+                UPDATE subscriptions
+                SET status = 'active',
+                    starts_at = ?,
+                    ends_at = ?,
+                    grace_ends_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND organisation_id = ?
+                  AND status = 'pending'
+            """, (
+                starts_at, ends_at, grace_ends_at, timestamp,
+                payment['subscription_id'], payment['organisation_id'],
+            ))
+            if subscription_update.rowcount != 1:
+                raise RuntimeError(
+                    "Subscription status changed during verification."
+                )
+
+            audit_details = {
+                'organisation': payment['organisation_name'],
+                'reference': payment['reference'],
+                'amount': str(payment['amount']),
+                'currency': payment['currency'],
+                'billing_interval': interval,
+                'starts_at': starts_at,
+                'ends_at': ends_at,
+                'grace_ends_at': grace_ends_at,
+                'grace_period_days': grace_days,
+            }
+            db.execute("""
+                INSERT INTO platform_audit_logs
+                    (actor_admin_id, action, target_type,
+                     target_id, details, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                actor['id'],
+                'subscription_payment_verified',
+                'subscription_payment',
+                str(payment_id),
+                json.dumps(audit_details, sort_keys=True),
+                timestamp,
+            ))
+            db.commit()
+
+        except Exception:
+            db.rollback()
+            raise
+
+        flash(
+            'Payment verified and subscription activated successfully.',
+            'success',
+        )
+        return redirect(url_for('platform_payments'))
+
+
     @app.get('/platform/organisations')
     @platform_admin_required
     def platform_organisations():
@@ -197,6 +968,226 @@ def create_app(test_config=None):
             'platform_organisations.html',
             admin=current_platform_admin(),
             organisations=organisations
+        )
+
+
+    @app.get('/platform/organisations/<int:organisation_id>')
+    @platform_admin_required
+    def platform_organisation_detail(organisation_id):
+        organisation = row(
+            "SELECT * FROM organisations WHERE id = ?",
+            (organisation_id,)
+        )
+        if not organisation:
+            abort(404)
+
+        owner = row(
+            """
+            SELECT u.id, u.full_name, u.email, u.phone, u.role,
+                   u.is_active, u.must_change_password, u.created_at
+            FROM organisation_owners own
+            JOIN users u
+              ON u.id = own.user_id
+             AND u.organisation_id = own.organisation_id
+            WHERE own.organisation_id = ?
+            """,
+            (organisation_id,)
+        )
+
+        administrators = rows(
+            """
+            SELECT id, full_name, email, phone, role, is_active,
+                   must_change_password, created_at
+            FROM users
+            WHERE organisation_id = ? AND role = 'admin'
+            ORDER BY id
+            """,
+            (organisation_id,)
+        )
+
+        invitation = None
+        invitation_status = "No invitation recorded"
+
+        if owner:
+            invitation = row(
+                """
+                SELECT created_at, expires_at, used_at, revoked_at
+                FROM organisation_owner_invitations
+                WHERE organisation_id = ? AND user_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (organisation_id, owner["id"])
+            )
+
+        if invitation:
+            if invitation["used_at"]:
+                invitation_status = "Completed"
+            elif invitation["revoked_at"]:
+                invitation_status = "Revoked"
+            elif invitation["expires_at"] <= now():
+                invitation_status = "Expired"
+            else:
+                invitation_status = "Invitation pending"
+
+        return render_template(
+            "platform_organisation_detail.html",
+            admin=current_platform_admin(),
+            organisation=organisation,
+            owner=owner,
+            administrators=administrators,
+            invitation=invitation,
+            invitation_status=invitation_status,
+        )
+
+    @app.get('/platform/administrators')
+    @platform_admin_required
+    def platform_administrators():
+        administrators = rows("""
+            SELECT id, full_name, email, is_active, must_change_password,
+                   mfa_enabled, created_at, last_login_at
+            FROM platform_admins
+            ORDER BY full_name, id
+        """)
+        return render_template(
+            'platform_administrators.html',
+            admin=current_platform_admin(),
+            administrators=administrators
+        )
+
+    @app.post('/platform/administrators/<int:admin_id>/<action>')
+    @platform_admin_required
+    def platform_administrator_action(admin_id, action):
+        if action not in ('activate', 'deactivate'):
+            abort(400)
+
+        actor = current_platform_admin()
+        if not actor:
+            abort(403)
+
+        if action == 'deactivate' and int(actor['id']) == admin_id:
+            flash("You cannot deactivate your own account.", 'error')
+            return redirect(url_for('platform_administrators'))
+
+        db = get_db()
+        timestamp = now()
+
+        target = row(
+            "SELECT id, full_name, email, is_active FROM platform_admins WHERE id=?",
+            (admin_id,)
+        )
+        if not target:
+            abort(404)
+
+        if action == 'deactivate':
+            # The conditional update protects the last active account.
+            cursor = db.execute("""
+                UPDATE platform_admins
+                SET is_active = 0
+                WHERE id = ?
+                  AND is_active = 1
+                  AND (SELECT COUNT(*) FROM platform_admins
+                       WHERE is_active = 1) > 1
+            """, (admin_id,))
+        else:
+            cursor = db.execute("""
+                UPDATE platform_admins
+                SET is_active = 1
+                WHERE id = ? AND is_active = 0
+            """, (admin_id,))
+
+        if cursor.rowcount != 1:
+            db.rollback()
+            flash(
+                "No account change was made. The account may already have "
+                "that status, or it may be the last active administrator.",
+                'error'
+            )
+            return redirect(url_for('platform_administrators'))
+
+        if action == 'deactivate':
+            db.execute(
+                "DELETE FROM platform_sessions WHERE admin_id = ?",
+                (admin_id,)
+            )
+
+        db.execute("""
+            INSERT INTO platform_audit_logs
+                (actor_admin_id, action, target_type, target_id, details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            actor['id'],
+            f'platform_admin_{action}d',
+            'platform_admin',
+            str(admin_id),
+            f"{target['full_name']} ({target['email']})",
+            timestamp
+        ))
+        db.commit()
+
+        flash(
+            f"Administrator account {action}d successfully.",
+            'success'
+        )
+        return redirect(url_for('platform_administrators'))
+
+    @app.get('/platform/audit')
+    @platform_admin_required
+    def platform_audit():
+        search = (request.args.get('q') or '').strip()[:100]
+
+        try:
+            page = max(1, int(request.args.get('page', '1')))
+        except (TypeError, ValueError):
+            page = 1
+
+        per_page = 50
+        offset = (page - 1) * per_page
+
+        where_clause = ""
+        params = ()
+        if search:
+            pattern = f"%{search}%"
+            where_clause = """
+                WHERE l.action LIKE ?
+                   OR l.target_type LIKE ?
+                   OR l.target_id LIKE ?
+                   OR l.details LIKE ?
+                   OR a.email LIKE ?
+                   OR a.full_name LIKE ?
+            """
+            params = (pattern, pattern, pattern, pattern, pattern, pattern)
+
+        total = row(f"""
+            SELECT COUNT(*) AS total
+            FROM platform_audit_logs l
+            LEFT JOIN platform_admins a ON a.id = l.actor_admin_id
+            {where_clause}
+        """, params)['total']
+
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, total_pages)
+        offset = (page - 1) * per_page
+
+        entries = rows(f"""
+            SELECT l.id, l.action, l.target_type, l.target_id,
+                   l.details, l.created_at,
+                   a.full_name AS actor_name, a.email AS actor_email
+            FROM platform_audit_logs l
+            LEFT JOIN platform_admins a ON a.id = l.actor_admin_id
+            {where_clause}
+            ORDER BY l.created_at DESC, l.id DESC
+            LIMIT ? OFFSET ?
+        """, params + (per_page, offset))
+
+        return render_template(
+            'platform_audit.html',
+            admin=current_platform_admin(),
+            entries=entries,
+            search=search,
+            page=page,
+            total_pages=total_pages,
+            total=total
         )
 
     @app.post('/platform/organisations/<int:organisation_id>/<action>')
@@ -212,54 +1203,239 @@ def create_app(test_config=None):
             abort(400)
 
         expected, new_status = transitions[action]
+        db = get_db()
+
         organisation = row(
             "SELECT id, name, status FROM organisations WHERE id=?",
             (organisation_id,)
         )
         if not organisation:
             abort(404)
+
         if organisation['status'] != expected:
             flash("Invalid organisation status transition.", 'error')
             return redirect(url_for('platform_organisations'))
 
-        admin = current_platform_admin()
+        invitation_url = None
+        token = None
         timestamp = now()
-        db = get_db()
+        admin = current_platform_admin()
 
         if action == 'approve':
-            db.execute(
-                "UPDATE organisations SET status=?, approved_at=?, approved_by=? WHERE id=? AND status=?",
-                (new_status, timestamp, admin['id'], organisation_id, expected)
-            )
-        elif action == 'suspend':
-            db.execute(
-                "UPDATE organisations SET status=?, suspended_at=? WHERE id=? AND status=?",
-                (new_status, timestamp, organisation_id, expected)
-            )
-        else:
-            db.execute(
-                "UPDATE organisations SET status=?, suspended_at=NULL WHERE id=? AND status=?",
-                (new_status, organisation_id, expected)
+            # Invitation links must use an explicitly configured trusted URL.
+            base_url = (current_app.config.get('PUBLIC_BASE_URL') or '').strip()
+            try:
+                parsed = urlsplit(base_url)
+                hostname = (parsed.hostname or '').lower()
+                valid_url = (
+                    parsed.scheme in ('https', 'http')
+                    and bool(hostname)
+                    and not parsed.username
+                    and not parsed.password
+                    and not parsed.query
+                    and not parsed.fragment
+                )
+                if parsed.scheme == 'http':
+                    valid_url = valid_url and (
+                        current_app.config.get('APP_ENV') != 'production'
+                        and hostname in ('localhost', '127.0.0.1', '::1')
+                    )
+                elif parsed.scheme != 'https':
+                    valid_url = False
+
+                # Accessing port also detects malformed port values.
+                _ = parsed.port
+            except ValueError:
+                valid_url = False
+
+            if not valid_url:
+                flash(
+                    "Approval is blocked: configure a valid trusted public HTTPS URL first.",
+                    'error'
+                )
+                return redirect(url_for('platform_organisations'))
+
+            owners = rows(
+                """
+                SELECT u.id, u.organisation_id, u.role, u.is_active
+                FROM organisation_owners own
+                JOIN users u
+                  ON u.id = own.user_id
+                 AND u.organisation_id = own.organisation_id
+                WHERE own.organisation_id = ?
+                """,
+                (organisation_id,)
             )
 
-        updated = row("SELECT status FROM organisations WHERE id=?", (organisation_id,))
-        if not updated or updated['status'] != new_status:
+            if (
+                len(owners) != 1
+                or owners[0]['role'] != 'admin'
+                or owners[0]['is_active'] != 0
+            ):
+                flash(
+                    "Approval is blocked: the organisation must have exactly one linked inactive owner account.",
+                    'error'
+                )
+                return redirect(url_for('platform_organisations'))
+
+            owner = owners[0]
+            token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(hours=48)
+            ).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+        try:
+            if action in ('reject', 'suspend'):
+                db.execute(
+                    """
+                    UPDATE organisation_owner_invitations
+                    SET revoked_at = ?
+                    WHERE organisation_id = ?
+                      AND used_at IS NULL
+                      AND revoked_at IS NULL
+                    """,
+                    (timestamp, organisation_id)
+                )
+
+            if action == 'approve':
+                changed = db.execute(
+                    """
+                    UPDATE organisations
+                    SET status = ?, approved_at = ?, approved_by = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        new_status, timestamp, admin['id'],
+                        organisation_id, expected
+                    )
+                )
+
+                if changed.rowcount != 1:
+                    raise RuntimeError("Organisation approval lost a concurrent status race.")
+
+                db.execute(
+                    """
+                    UPDATE organisation_owner_invitations
+                    SET revoked_at = ?
+                    WHERE organisation_id = ?
+                      AND used_at IS NULL
+                      AND revoked_at IS NULL
+                    """,
+                    (timestamp, organisation_id)
+                )
+
+                db.execute(
+                    """
+                    INSERT INTO organisation_owner_invitations
+                        (organisation_id, user_id, token_hash, created_by,
+                         created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        organisation_id, owner['id'], token_hash,
+                        admin['id'], timestamp, expires_at
+                    )
+                )
+
+                db.execute(
+                    """
+                    INSERT INTO platform_audit_logs
+                        (actor_admin_id, action, target_type, target_id,
+                         details, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        admin['id'], 'organisation_approve',
+                        'organisation', str(organisation_id),
+                        f"{organisation['name']}: pending -> active",
+                        timestamp
+                    )
+                )
+
+                db.execute(
+                    """
+                    INSERT INTO platform_audit_logs
+                        (actor_admin_id, action, target_type, target_id,
+                         details, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        admin['id'], 'owner_invitation_created',
+                        'organisation_owner', str(owner['id']),
+                        f"Organisation {organisation_id}; expires {expires_at}",
+                        timestamp
+                    )
+                )
+
+                invitation_url = (
+                    base_url.rstrip('/')
+                    + url_for('setup_owner_password')
+                    + '#'
+                    + token
+                )
+
+            else:
+                if action == 'suspend':
+                    changed = db.execute(
+                        """
+                        UPDATE organisations
+                        SET status = ?, suspended_at = ?
+                        WHERE id = ? AND status = ?
+                        """,
+                        (new_status, timestamp, organisation_id, expected)
+                    )
+                elif action == 'reactivate':
+                    changed = db.execute(
+                        """
+                        UPDATE organisations
+                        SET status = ?, suspended_at = NULL
+                        WHERE id = ? AND status = ?
+                        """,
+                        (new_status, organisation_id, expected)
+                    )
+                else:
+                    changed = db.execute(
+                        """
+                        UPDATE organisations
+                        SET status = ?
+                        WHERE id = ? AND status = ?
+                        """,
+                        (new_status, organisation_id, expected)
+                    )
+
+                if changed.rowcount != 1:
+                    raise RuntimeError("Organisation status transition lost a concurrent update.")
+
+                db.execute(
+                    """
+                    INSERT INTO platform_audit_logs
+                        (actor_admin_id, action, target_type, target_id,
+                         details, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        admin['id'], f'organisation_{action}',
+                        'organisation', str(organisation_id),
+                        f"{organisation['name']}: {expected} -> {new_status}",
+                        timestamp
+                    )
+                )
+
+            db.commit()
+
+        except Exception:
             db.rollback()
-            flash("Organisation status was not changed.", 'error')
-            return redirect(url_for('platform_organisations'))
+            raise
 
-        db.execute(
-            """INSERT INTO platform_audit_logs
-            (actor_admin_id, action, target_type, target_id, details, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                admin['id'], f'organisation_{action}', 'organisation',
-                str(organisation_id),
-                f"{organisation['name']}: {expected} -> {new_status}",
-                timestamp
+        if action == 'approve':
+            return render_template(
+                'platform_owner_invitation.html',
+                organisation=organisation,
+                invitation_url=invitation_url,
+                expires_at=expires_at
             )
-        )
-        db.commit()
+
         flash(f"{organisation['name']} is now {new_status}.", 'success')
         return redirect(url_for('platform_organisations'))
 
@@ -273,8 +1449,7 @@ def create_app(test_config=None):
         contact_name = request.form.get('contact_name', '').strip()
         email = request.form.get('email', '').strip().lower()
         phone = request.form.get('phone', '').strip()
-        password = request.form.get('password', '')
-        password_confirmation = request.form.get('password_confirmation', '')
+
 
         if not organisation_name or not contact_name or not email:
             flash('Complete all required organisation and contact fields.', 'error')
@@ -286,14 +1461,6 @@ def create_app(test_config=None):
 
         if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
             flash('Enter a valid email address.', 'error')
-            return render_template('register.html')
-
-        if len(password) < 12:
-            flash('Your password must contain at least 12 characters.', 'error')
-            return render_template('register.html')
-
-        if password != password_confirmation:
-            flash('The password confirmation does not match.', 'error')
             return render_template('register.html')
 
         db = get_db()
@@ -342,7 +1509,7 @@ def create_app(test_config=None):
                 """,
                 (
                     organisation_id, contact_name, email, phone or None,
-                    generate_password_hash(password), timestamp
+                    generate_password_hash(secrets.token_urlsafe(48)), timestamp
                 )
             )
 
@@ -371,6 +1538,200 @@ def create_app(test_config=None):
             organisation_name=organisation_name,
             organisation_code=organisation_code
         )
+
+    @app.route('/setup-owner', methods=['GET', 'POST'])
+    def setup_owner_password():
+        generic_error = (
+            "This invitation is invalid or is no longer available. "
+            "Please contact your organisation representative."
+        )
+
+        if request.method == 'GET':
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token='',
+                setup_error=''
+            )
+
+        token = (request.form.get('token') or '').strip()
+        valid_token = bool(token) and len(token) <= 512
+        token_hash = (
+            hashlib.sha256(token.encode('utf-8')).hexdigest()
+            if valid_token else None
+        )
+        identity = token_hash or 'invalid-token'
+
+        if owner_invitation_is_locked(identity):
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token='',
+                setup_error=generic_error
+            ), 429
+
+        if not valid_token:
+            record_owner_invitation_failure(identity)
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token='',
+                setup_error=generic_error
+            ), 400
+
+        timestamp = now()
+        invitation = row(
+            """
+            SELECT
+                i.id AS invitation_id,
+                i.organisation_id,
+                i.user_id,
+                u.role,
+                u.is_active
+            FROM organisation_owner_invitations i
+            JOIN organisations o
+              ON o.id = i.organisation_id
+            JOIN organisation_owners own
+              ON own.organisation_id = i.organisation_id
+             AND own.user_id = i.user_id
+            JOIN users u
+              ON u.id = i.user_id
+             AND u.organisation_id = i.organisation_id
+            WHERE i.token_hash = ?
+              AND i.used_at IS NULL
+              AND i.revoked_at IS NULL
+              AND i.expires_at > ?
+              AND o.status = 'active'
+            """,
+            (token_hash, timestamp)
+        )
+
+        if (
+            not invitation
+            or invitation['role'] != 'admin'
+            or invitation['is_active'] != 0
+        ):
+            record_owner_invitation_failure(identity)
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token='',
+                setup_error=generic_error
+            ), 400
+
+        password = request.form.get('password') or ''
+        confirmation = request.form.get('confirm_password') or ''
+
+        if len(password) < 12:
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token=token,
+                setup_error='Password must contain at least 12 characters.'
+            ), 400
+
+        if password != confirmation:
+            return render_template(
+                'setup_owner_password.html',
+                submitted_token=token,
+                setup_error='The passwords do not match.'
+            ), 400
+
+        db = get_db()
+        password_hash = generate_password_hash(password)
+
+        try:
+            changed_user = db.execute(
+                """
+                UPDATE users
+                SET password_hash = ?,
+                    is_active = 1,
+                    must_change_password = 0
+                WHERE id = ?
+                  AND organisation_id = ?
+                  AND role = 'admin'
+                  AND is_active = 0
+                  AND EXISTS (
+                      SELECT 1 FROM organisations
+                      WHERE id = ? AND status = 'active'
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM organisation_owners
+                      WHERE organisation_id = ? AND user_id = ?
+                  )
+                """,
+                (
+                    password_hash,
+                    invitation['user_id'],
+                    invitation['organisation_id'],
+                    invitation['organisation_id'],
+                    invitation['organisation_id'],
+                    invitation['user_id']
+                )
+            )
+
+            if changed_user.rowcount != 1:
+                db.rollback()
+                record_owner_invitation_failure(identity)
+                return render_template(
+                    'setup_owner_password.html',
+                    submitted_token='',
+                    setup_error=generic_error
+                ), 400
+
+            consumed = db.execute(
+                """
+                UPDATE organisation_owner_invitations
+                SET used_at = ?
+                WHERE id = ?
+                  AND token_hash = ?
+                  AND used_at IS NULL
+                  AND revoked_at IS NULL
+                  AND expires_at > ?
+                """,
+                (
+                    timestamp,
+                    invitation['invitation_id'],
+                    token_hash,
+                    timestamp
+                )
+            )
+
+            if consumed.rowcount != 1:
+                db.rollback()
+                record_owner_invitation_failure(identity)
+                return render_template(
+                    'setup_owner_password.html',
+                    submitted_token='',
+                    setup_error=generic_error
+                ), 400
+
+            db.execute(
+                """
+                INSERT INTO platform_audit_logs
+                    (actor_admin_id, action, target_type, target_id,
+                     details, created_at)
+                VALUES (NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    'organisation_owner_password_set',
+                    'organisation_owner',
+                    str(invitation['user_id']),
+                    (
+                        f"Organisation {invitation['organisation_id']}; "
+                        f"invitation {invitation['invitation_id']}"
+                    ),
+                    timestamp
+                )
+            )
+
+            clear_owner_invitation_failures(identity, commit=False, include_ip_wide=False)
+            db.commit()
+
+        except Exception:
+            db.rollback()
+            raise
+
+        flash(
+            'Your password has been set. You can now sign in.',
+            'success'
+        )
+        return redirect(url_for('login_view'))
 
     @app.route('/login',methods=['GET','POST'])
     def login_view():
@@ -524,6 +1885,167 @@ def create_app(test_config=None):
             pending=pending,
             lessons=lessons
         )
+
+    @app.get('/billing')
+    @admin_required
+    def organisation_billing():
+        organisation_id = current_user()['organisation_id']
+
+        plans = rows("""
+            SELECT id, name, description, amount, currency,
+                   billing_interval, max_students, max_staff,
+                   storage_limit_mb
+            FROM subscription_plans
+            WHERE is_active = 1
+            ORDER BY amount, name
+        """)
+
+        subscriptions = rows("""
+            SELECT
+                s.id, s.status, s.starts_at, s.ends_at,
+                s.grace_ends_at, s.created_at,
+                COALESCE(s.plan_name_snapshot, p.name) AS plan_name,
+                COALESCE(s.amount_snapshot, p.amount) AS agreed_amount,
+                COALESCE(s.currency_snapshot, p.currency) AS agreed_currency,
+                COALESCE(s.billing_interval_snapshot, p.billing_interval)
+                    AS agreed_billing_interval,
+                s.discount_amount_snapshot,
+                s.final_amount_snapshot
+            FROM subscriptions s
+            LEFT JOIN subscription_plans p ON p.id = s.plan_id
+            WHERE s.organisation_id = ?
+            ORDER BY s.created_at DESC, s.id DESC
+        """, (organisation_id,))
+
+        subscription_payments = rows("""
+            SELECT id, subscription_id, amount, currency, payment_method,
+                   provider, reference, status, submitted_at, verified_at
+            FROM subscription_payments
+            WHERE organisation_id = ?
+            ORDER BY submitted_at DESC, id DESC
+        """, (organisation_id,))
+
+        current_terms = row("""
+            SELECT t.version, t.terms_text, t.published_at, a.accepted_at
+            FROM platform_terms_versions t
+            LEFT JOIN organisation_terms_acceptances a
+              ON a.terms_version = t.version
+             AND a.organisation_id = ?
+            WHERE t.is_current = 1
+            LIMIT 1
+        """, (organisation_id,))
+
+        return render_template(
+            'organisation_billing.html',
+            plans=plans,
+            subscriptions=subscriptions,
+            subscription_payments=subscription_payments,
+            current_terms=current_terms,
+        )
+
+    @app.post('/billing/subscribe')
+    @admin_required
+    def organisation_submit_subscription():
+        user = current_user()
+        organisation_id = user['organisation_id']
+        provider = (request.form.get('provider') or '').strip()
+        reference = (request.form.get('reference') or '').strip()
+        plan_id_text = (request.form.get('plan_id') or '').strip()
+
+        if not provider or len(provider) > 120:
+            flash('Enter a payment provider or channel (maximum 120 characters).', 'error')
+            return redirect(url_for('organisation_billing'))
+
+        if not reference or len(reference) > 160:
+            flash('Enter a valid payment transaction reference (maximum 160 characters).', 'error')
+            return redirect(url_for('organisation_billing'))
+
+        try:
+            plan_id = int(plan_id_text)
+        except (TypeError, ValueError):
+            flash('Select a valid subscription plan.', 'error')
+            return redirect(url_for('organisation_billing'))
+
+        plan = row("""
+            SELECT id, name, amount, currency, billing_interval
+            FROM subscription_plans
+            WHERE id = ? AND is_active = 1
+        """, (plan_id,))
+
+        if not plan:
+            flash('That subscription plan is unavailable. Please select an active plan.', 'error')
+            return redirect(url_for('organisation_billing'))
+
+        db = get_db()
+        timestamp = now()
+
+        try:
+            subscription_cursor = db.execute("""
+                INSERT INTO subscriptions (
+                    organisation_id, plan_id, status,
+                    created_at, updated_at,
+                    plan_name_snapshot, amount_snapshot,
+                    currency_snapshot, billing_interval_snapshot,
+                    discount_amount_snapshot, final_amount_snapshot
+                )
+                VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, ?)
+                RETURNING id
+            """, (
+                organisation_id,
+                plan['id'],
+                timestamp,
+                timestamp,
+                plan['name'],
+                plan['amount'],
+                plan['currency'],
+                plan['billing_interval'],
+                plan['amount'],
+            ))
+            subscription_id = subscription_cursor.fetchone()['id']
+
+            db.execute("""
+                INSERT INTO subscription_payments (
+                    organisation_id, subscription_id, amount, currency,
+                    payment_method, provider, reference, status, submitted_at
+                )
+                VALUES (?, ?, ?, ?, 'manual', ?, ?, 'pending', ?)
+            """, (
+                organisation_id,
+                subscription_id,
+                plan['amount'],
+                plan['currency'],
+                provider,
+                reference,
+                timestamp,
+            ))
+
+            audit(
+                user['id'],
+                'subscription_payment_submitted',
+                'subscription',
+                str(subscription_id),
+                f"Plan: {plan['name']}; provider: {provider}; reference: {reference}",
+            )
+            db.commit()
+
+        except Exception:
+            db.rollback()
+            duplicate = row(
+                "SELECT id FROM subscription_payments WHERE reference = ?",
+                (reference,),
+            )
+            if duplicate:
+                flash('That payment reference has already been submitted. Check the reference and try again.', 'error')
+                return redirect(url_for('organisation_billing'))
+            raise
+
+        flash(
+            'Your subscription payment details have been submitted. '
+            'Your subscription will remain pending until the Platform Super Admin verifies payment.',
+            'success',
+        )
+        return redirect(url_for('organisation_billing'))
+
 
     @app.get('/students')
     @admin_required

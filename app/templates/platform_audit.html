@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Platform Audit Logs | Holiday Science Hub</title>
+<style>
+body{margin:0;padding:28px;background:#101827;color:#e5e7eb;font-family:Arial,sans-serif}
+main{max-width:1300px;margin:auto}
+a{color:#60a5fa;text-decoration:none}
+.panel{margin-top:22px;padding:20px;background:#1e293b;border:1px solid #334155;border-radius:12px;overflow-x:auto}
+input,button{padding:10px;border-radius:6px;border:1px solid #475569}
+input{background:#0f172a;color:white;min-width:240px}
+button{background:#2563eb;color:white;cursor:pointer}
+table{width:100%;border-collapse:collapse;min-width:900px}
+th,td{padding:12px;text-align:left;border-bottom:1px solid #334155;font-size:12px;vertical-align:top}
+th{color:#94a3b8}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Platform Audit Logs</h1>
+<p>Read-only history of Platform Super Admin actions.</p>
+<a href="{{ url_for('platform_dashboard') }}">← Control Centre</a>
+</header>
+
+<section class="panel">
+<form method="get" action="{{ url_for('platform_audit') }}">
+<input name="q" value="{{ search }}" maxlength="100" placeholder="Search action, administrator or details">
+<button type="submit">Search</button>
+{% if search %}<a href="{{ url_for('platform_audit') }}">Clear</a>{% endif %}
+</form>
+<p>{{ total }} matching audit record(s). Page {{ page }} of {{ total_pages }}.</p>
+<table>
+<thead>
+<tr><th>Date</th><th>Administrator</th><th>Action</th>
+<th>Target</th><th>Details</th></tr>
+</thead>
+<tbody>
+{% for item in entries %}
+<tr>
+<td>{{ item.created_at }}</td>
+<td>{{ item.actor_name or 'Deleted administrator' }}<br>{{ item.actor_email or '' }}</td>
+<td>{{ item.action }}</td>
+<td>{{ item.target_type or '' }} #{{ item.target_id or '' }}</td>
+<td>{{ item.details or '' }}</td>
+</tr>
+{% else %}
+<tr><td colspan="5">No audit records found.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+
+<nav aria-label="Audit log pages" style="display:flex;gap:14px;align-items:center;margin-top:20px">
+{% if page > 1 %}
+<a href="{{ url_for('platform_audit', q=search, page=page-1) }}">← Previous</a>
+{% endif %}
+<span>Page {{ page }} / {{ total_pages }}</span>
+{% if page < total_pages %}
+<a href="{{ url_for('platform_audit', q=search, page=page+1) }}">Next →</a>
+{% endif %}
+</nav>
+</section>
+</main>
+</body>
+</html>

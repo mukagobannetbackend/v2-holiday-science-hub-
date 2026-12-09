@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ organisation['name'] }} | Organisation Details</title>
+    <style>
+        body{margin:0;padding:28px;background:#101827;color:#e5e7eb;font-family:Arial,sans-serif}
+        .container{max-width:1100px;margin:auto}
+        a{color:#60a5fa;text-decoration:none}
+        a:hover{text-decoration:underline}
+        .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+        .panel{margin-top:20px;padding:22px;background:#1e293b;border:1px solid #334155;border-radius:12px}
+        h1{margin-bottom:8px}
+        h2{margin-top:0;font-size:19px}
+        .muted{color:#94a3b8}
+        .status{display:inline-block;padding:5px 9px;border-radius:6px;background:#334155;text-transform:capitalize}
+        .details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+        .field{min-width:0}
+        .field label{display:block;color:#94a3b8;font-size:12px;margin-bottom:5px}
+        .field strong{overflow-wrap:anywhere}
+        table{width:100%;border-collapse:collapse}
+        th,td{padding:12px;text-align:left;border-bottom:1px solid #334155;font-size:14px}
+        th{color:#94a3b8}
+        .empty{color:#94a3b8;padding:12px 0}
+        @media(max-width:650px){body{padding:15px}.details{grid-template-columns:1fr}.panel{padding:16px}}
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="top">
+        <div>
+            <p class="muted">PLATFORM CONTROL CENTRE / ORGANISATIONS</p>
+            <h1>{{ organisation['name'] }}</h1>
+            <span class="status">{{ organisation['status'] }}</span>
+        </div>
+        <a href="{{ url_for('platform_organisations') }}">← Back to organisations</a>
+    </div>
+
+    <section class="panel">
+        <h2>Organisation profile</h2>
+        <div class="details">
+            <div class="field"><label>Organisation name</label><strong>{{ organisation['name'] }}</strong></div>
+            <div class="field"><label>Organisation code</label><strong>{{ organisation['code'] }}</strong></div>
+            <div class="field"><label>Registration contact</label><strong>{{ organisation['contact_name'] or '—' }}</strong></div>
+            <div class="field"><label>Contact email</label><strong>{{ organisation['contact_email'] or '—' }}</strong></div>
+            <div class="field"><label>Contact phone</label><strong>{{ organisation['contact_phone'] or '—' }}</strong></div>
+            <div class="field"><label>Registered</label><strong>{{ organisation['created_at'] }}</strong></div>
+        </div>
+    </section>
+
+    <section class="panel">
+        <h2>{{ 'Organisation owner / first administrator' if owner and owner['is_active'] else 'Proposed owner / first administrator' }}</h2>
+        {% if owner %}
+        <div class="details">
+            <div class="field"><label>Full name</label><strong>{{ owner['full_name'] }}</strong></div>
+            <div class="field"><label>Email</label><strong>{{ owner['email'] }}</strong></div>
+            <div class="field"><label>Phone</label><strong>{{ owner['phone'] or '—' }}</strong></div>
+            <div class="field"><label>Account status</label><strong>{{ 'Active' if owner['is_active'] else 'Awaiting activation' }}</strong></div>
+            <div class="field"><label>Password setup required</label><strong>{{ 'Yes' if owner['must_change_password'] else 'No' }}</strong></div>
+            <div class="field"><label>Invitation status</label><strong>{{ invitation_status }}</strong></div>
+            {% if invitation %}
+            <div class="field"><label>Invitation created</label><strong>{{ invitation['created_at'] }}</strong></div>
+            <div class="field"><label>Invitation expires</label><strong>{{ invitation['expires_at'] }}</strong></div>
+            {% endif %}
+        </div>
+        {% else %}
+        <p class="empty">No linked organisation owner was found. Approval should remain blocked until the ownership record is corrected.</p>
+        {% endif %}
+    </section>
+
+    <section class="panel">
+        <h2>Organisation administrators</h2>
+        {% if administrators %}
+        <table>
+            <thead><tr><th>Name</th><th>Email</th><th>Account status</th><th>Account type</th></tr></thead>
+            <tbody>
+            {% for account in administrators %}
+                <tr>
+                    <td>{{ account['full_name'] }}{% if owner and account['id'] == owner['id'] %} <span class="muted">(Owner)</span>{% endif %}</td>
+                    <td>{{ account['email'] }}</td>
+                    <td>{{ 'Active' if account['is_active'] else 'Inactive' }}</td>
+                    <td>{{ 'Owner / First administrator' if owner and account['id'] == owner['id'] else 'Additional administrator' }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="empty">No administrator accounts were found.</p>
+        {% endif %}
+    </section>
+</div>
+</body>
+</html>

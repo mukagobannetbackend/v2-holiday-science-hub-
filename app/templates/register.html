@@ -1,3 +1,4 @@
+
 {% extends 'base.html' %}
 {% block title %}Register your organisation - Holiday Science Hub{% endblock %}
 
@@ -6,7 +7,12 @@
     <div class="auth-card">
         <span class="eyebrow">HOLIDAY SCIENCE HUB</span>
         <h1>Register your organisation.</h1>
-        <p>Create your organisation and its owner account. Your registration will be reviewed before access is activated.</p>
+
+        <p>
+            Submit your organisation and contact details for review.
+            You will receive a private, one-time password-setup link
+            after your organisation is approved.
+        </p>
 
         <form method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -37,22 +43,15 @@
                        value="{{ request.form.get('phone', '') }}">
             </label>
 
-            <label>
-                Create password (at least 12 characters)
-                <input name="password" type="password" minlength="12"
-                       required autocomplete="new-password">
-            </label>
-
-            <label>
-                Confirm password
-                <input name="password_confirmation" type="password"
-                       minlength="12" required autocomplete="new-password">
-            </label>
-
-            <button type="submit" class="btn primary wide">Submit registration</button>
+            <button type="submit" class="btn primary wide">
+                Submit registration
+            </button>
         </form>
 
-        <p style="margin-top:18px;">Already registered? <a href="{{ url_for('login_view') }}">Sign in</a></p>
+        <p style="margin-top:18px;">
+            Already registered?
+            <a href="{{ url_for('login_view') }}">Sign in</a>
+        </p>
     </div>
 </div>
 {% endblock %}

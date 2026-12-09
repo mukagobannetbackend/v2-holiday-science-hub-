@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Platform Administrators | Holiday Science Hub</title>
+<style>
+body{margin:0;padding:28px;background:#101827;color:#e5e7eb;font-family:Arial,sans-serif}
+main{max-width:1200px;margin:auto}
+a{color:#60a5fa;text-decoration:none}
+.panel{margin-top:22px;padding:20px;background:#1e293b;border:1px solid #334155;border-radius:12px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:850px}
+th,td{padding:13px;text-align:left;border-bottom:1px solid #334155;font-size:13px}
+th{color:#94a3b8}
+button{border:0;border-radius:6px;padding:8px 11px;color:white;cursor:pointer}
+.deactivate{background:#b91c1c}.activate{background:#0369a1}
+.status{font-weight:bold;text-transform:capitalize}
+.flash{padding:12px;margin:12px 0;background:#334155;border-radius:7px}
+.actions form{display:inline}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Platform Administrators</h1>
+<p>Manage access for Platform Super Admin accounts.</p>
+<a href="{{ url_for('platform_dashboard') }}">← Control Centre</a>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% for category, message in messages %}
+<div class="flash">{{ message }}</div>
+{% endfor %}
+{% endwith %}
+
+<section class="panel">
+<table>
+<thead>
+<tr>
+<th>Name</th><th>Email</th><th>Status</th><th>MFA</th>
+<th>Password change</th><th>Last login</th><th>Action</th>
+</tr>
+</thead>
+<tbody>
+{% for item in administrators %}
+<tr>
+<td>{{ item.full_name }}</td>
+<td>{{ item.email }}</td>
+<td class="status">{{ 'Active' if item.is_active else 'Inactive' }}</td>
+<td>{{ 'Enabled' if item.mfa_enabled else 'Not enrolled' }}</td>
+<td>{{ 'Required' if item.must_change_password else 'Not required' }}</td>
+<td>{{ item.last_login_at or 'Never' }}</td>
+<td class="actions">
+{% if item.is_active %}
+<form method="post" action="{{ url_for('platform_administrator_action', admin_id=item.id, action='deactivate') }}" onsubmit="return confirm('Deactivate this administrator and revoke all their sessions?')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<button class="deactivate" type="submit">Deactivate</button>
+</form>
+{% else %}
+<form method="post" action="{{ url_for('platform_administrator_action', admin_id=item.id, action='activate') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<button class="activate" type="submit">Activate</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% else %}
+<tr><td colspan="7">No platform administrators found.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+</main>
+</body>
+</html>

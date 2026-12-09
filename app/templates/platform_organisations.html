@@ -56,7 +56,7 @@
             <tbody>
             {% for org in organisations %}
                 <tr>
-                    <td>{{ org['name'] }}</td>
+                    <td><a href="{{ url_for('platform_organisation_detail', organisation_id=org['id']) }}">{{ org['name'] }}</a></td>
                     <td>{{ org['code'] }}</td>
                     <td>{{ org['contact_name'] or '—' }}</td>
                     <td>{{ org['contact_email'] or '—' }}</td>

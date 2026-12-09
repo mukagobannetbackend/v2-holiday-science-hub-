@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}Subscription & Billing | Holiday Science Hub{% endblock %}
+
+{% block content %}
+<div class="billing-page">
+  <header class="billing-heading">
+    <p class="muted">ORGANISATION MANAGEMENT</p>
+    <h1>Subscription & Billing</h1>
+    <p>Review available plans, your subscription history, payment records and current platform terms.</p>
+  </header>
+
+  <section class="billing-card">
+    <h2>Available subscription plans</h2>
+    {% if plans %}
+    <div class="billing-submit-panel">
+      <h3>Choose a plan and submit payment</h3>
+      <p>Select the plan you want, then enter the payment channel and transaction reference. The amount is taken directly from the selected plan.</p>
+      <form method="post" action="{{ url_for('organisation_submit_subscription') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label for="billing-plan">Subscription plan</label>
+        <select id="billing-plan" name="plan_id" required>
+          <option value="">Choose a plan</option>
+          {% for plan in plans %}
+            <option value="{{ plan.id }}">
+              {{ plan.name }} — {{ plan.currency }} {{ "{:,.2f}".format(plan.amount|float) }} / {{ plan.billing_interval }}
+            </option>
+          {% endfor %}
+        </select>
+
+        <label for="billing-provider">Payment provider or channel</label>
+        <input id="billing-provider" name="provider" type="text"
+               maxlength="120" placeholder="e.g. MTN Mobile Money, Airtel Money or bank"
+               required>
+
+        <label for="billing-reference">Payment transaction reference</label>
+        <input id="billing-reference" name="reference" type="text"
+               maxlength="160" required>
+
+        <button type="submit">Submit payment details</button>
+      </form>
+      <p class="muted">Submitting details does not activate your subscription. The Platform Super Admin must verify the payment first.</p>
+    </div>
+    <div class="billing-table-wrap">
+      <table>
+        <thead><tr><th>Plan</th><th>Price</th><th>Billing</th><th>Students</th><th>Staff</th><th>Storage</th></tr></thead>
+        <tbody>
+        {% for plan in plans %}
+          <tr>
+            <td><strong>{{ plan.name }}</strong><br>{{ plan.description or '' }}</td>
+            <td>{{ plan.currency }} {{ "{:,.2f}".format(plan.amount|float) }}</td>
+            <td>{{ plan.billing_interval|capitalize }}</td>
+            <td>{{ plan.max_students if plan.max_students is not none else 'Unlimited' }}</td>
+            <td>{{ plan.max_staff if plan.max_staff is not none else 'Unlimited' }}</td>
+            <td>{{ plan.storage_limit_mb if plan.storage_limit_mb is not none else 'Not specified' }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p>No active subscription plans are currently available.</p>
+    {% endif %}
+  </section>
+
+  <section class="billing-card">
+    <h2>Your organisation's subscriptions</h2>
+    {% if subscriptions %}
+    <div class="billing-table-wrap">
+      <table>
+        <thead><tr><th>Plan at purchase</th><th>Status</th><th>Agreed price</th><th>Discount</th><th>Final amount</th><th>Start</th><th>End</th></tr></thead>
+        <tbody>
+        {% for item in subscriptions %}
+          <tr>
+            <td>{{ item.plan_name or 'Plan' }}<br><small>{{ item.agreed_billing_interval or '' }}</small></td>
+            <td>{{ item.status|capitalize }}</td>
+            <td>{% if item.agreed_amount is not none %}{{ item.agreed_currency }} {{ "{:,.2f}".format(item.agreed_amount|float) }}{% else %}—{% endif %}</td>
+            <td>{% if item.discount_amount_snapshot is not none %}{{ item.agreed_currency }} {{ "{:,.2f}".format(item.discount_amount_snapshot|float) }}{% else %}—{% endif %}</td>
+            <td>{% if item.final_amount_snapshot is not none %}{{ item.agreed_currency }} {{ "{:,.2f}".format(item.final_amount_snapshot|float) }}{% elif item.agreed_amount is not none %}{{ item.agreed_currency }} {{ "{:,.2f}".format(item.agreed_amount|float) }}{% else %}—{% endif %}</td>
+            <td>{{ item.starts_at or '—' }}</td>
+            <td>{{ item.ends_at or '—' }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p>No subscription record is available for this organisation yet.</p>
+    {% endif %}
+  </section>
+
+  <section class="billing-card">
+    <h2>Subscription payment history</h2>
+    {% if subscription_payments %}
+    <div class="billing-table-wrap">
+      <table>
+        <thead><tr><th>Date submitted</th><th>Amount</th><th>Method</th><th>Provider</th><th>Reference</th><th>Status</th><th>Verified</th></tr></thead>
+        <tbody>
+        {% for payment in subscription_payments %}
+          <tr>
+            <td>{{ payment.submitted_at }}</td>
+            <td>{{ payment.currency }} {{ "{:,.2f}".format(payment.amount|float) }}</td>
+            <td>{{ payment.payment_method }}</td>
+            <td>{{ payment.provider or '—' }}</td>
+            <td>{{ payment.reference or '—' }}</td>
+            <td>{{ payment.status|capitalize }}</td>
+            <td>{{ payment.verified_at or '—' }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p>No subscription payments have been recorded for this organisation.</p>
+    {% endif %}
+  </section>
+
+  <section class="billing-card">
+    <h2>Current subscription terms</h2>
+    {% if current_terms %}
+      <p><strong>Version:</strong> {{ current_terms.version }}</p>
+      <p><strong>Published:</strong> {{ current_terms.published_at }}</p>
+      <div class="billing-terms">{{ current_terms.terms_text }}</div>
+      {% if current_terms.accepted_at %}
+        <p><strong>Organisation acceptance recorded:</strong> {{ current_terms.accepted_at }}</p>
+      {% else %}
+        <p>The current terms have not yet been accepted by this organisation.</p>
+      {% endif %}
+    {% else %}
+      <p>The platform has not published subscription terms yet.</p>
+    {% endif %}
+  </section>
+
+  <p class="muted">Only subscription payment details are submitted here. Student payment records are separate and are not changed by subscription billing.</p>
+</div>
+
+<style>
+.billing-page{max-width:1200px;margin:auto}
+.billing-submit-panel{padding:16px;margin-bottom:18px;border:1px solid var(--border,#ddd);border-radius:9px}
+.billing-submit-panel h3{margin:0 0 8px}
+.billing-submit-panel form{display:grid;gap:9px;max-width:560px}
+.billing-submit-panel input,.billing-submit-panel select{width:100%;padding:10px;border:1px solid var(--border,#ccc);border-radius:7px;background:var(--surface,#fff);color:inherit}
+.billing-submit-panel button{width:fit-content;padding:10px 16px;border:0;border-radius:7px;cursor:pointer}
+.billing-heading{margin-bottom:22px}
+.billing-heading h1{margin:5px 0}
+.billing-card{background:var(--surface,#fff);border:1px solid var(--border,#ddd);border-radius:12px;padding:20px;margin-bottom:20px;min-width:0}
+.billing-card h2{margin:0 0 16px;font-size:18px}
+.billing-table-wrap{width:100%;overflow-x:auto}
+.billing-table-wrap table{width:100%;border-collapse:collapse;min-width:680px}
+.billing-table-wrap th,.billing-table-wrap td{text-align:left;padding:11px;border-bottom:1px solid var(--border,#ddd);font-size:13px;vertical-align:top}
+.billing-terms{white-space:pre-wrap;line-height:1.6;max-height:360px;overflow:auto;padding:14px;border:1px solid var(--border,#ddd);border-radius:8px}
+</style>
+{% endblock %}

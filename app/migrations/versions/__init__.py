@@ -20,6 +20,15 @@ from .v0016_quarterly_billing import upgrade as add_quarterly_billing
 from .v0017_subscription_snapshots_promotions import upgrade as add_subscription_snapshots_promotions
 
 
+from .v0018_platform_auth_throttling import upgrade as add_platform_auth_throttling
+from .v0019_organisation_owner_invitations import upgrade as add_owner_invitations
+from .v0020_owner_invitation_id_sequence import upgrade as add_owner_invitation_id_sequence
+from .v0021_owner_invitation_throttles import upgrade as add_owner_invitation_throttles
+
+from .v0022_subscription_entitlements_and_terms import upgrade as add_subscription_entitlements_and_terms
+from .v0023_subscription_student_entitlement_snapshot import upgrade as add_subscription_student_entitlement_snapshot
+
+
 MIGRATIONS = [
     (
         "0001",
@@ -74,4 +83,10 @@ MIGRATIONS = [
     ("0015", "Add organisation owner relationships", add_organisation_owners),
     ("0016", "Add quarterly subscription billing", add_quarterly_billing),
     ("0017", "Add subscription snapshots and promotions", add_subscription_snapshots_promotions),
+    ("0018", "Add Platform Super Admin authentication throttling", add_platform_auth_throttling),
+    ("0019", "Add organisation owner password setup invitations", add_owner_invitations),
+    ("0020", "Add PostgreSQL owner invitation ID generation", add_owner_invitation_id_sequence),
+    ("0021", "Add organisation owner invitation throttling", add_owner_invitation_throttles),
+    ("0022", "Add subscription settings and versioned terms acceptance", add_subscription_entitlements_and_terms),
+    ("0023", "Snapshot agreed subscription student entitlements", add_subscription_student_entitlement_snapshot),
 ]
